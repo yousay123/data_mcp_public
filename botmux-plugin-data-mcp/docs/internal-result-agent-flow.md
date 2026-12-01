@@ -1,36 +1,50 @@
 # Internal result Agent flow
 
-The dual-model delivery path has one owner for each responsibility:
+The single- and dual-model paths share trusted caller identity, Data MCP
+validation and the existing general-purpose tools. They differ in which model
+receives and processes the query result.
 
-1. The calling Codex generates SQL and confirms metric, time range, filters,
-   grouping, unit, and timezone.
-2. Data MCP validates permissions and read-only policy, then executes the
-   approved SQL exactly once. ClickHouse JSON transport forces quoted Decimal
-   and 64-bit integer output; Python also preserves unquoted float tokens as a
-   defensive fallback, so values do not round before reaching the Agent.
-3. Data MCP derives canonical context from validated normalized SQL, binds it to
-   the query plan, adds the returned schema, and attaches an integrity digest.
-4. The MCP server passes bounded `rows`, `schema`, limit/quality manifest, and
-   canonical context over bounded stdio IPC to a separate private-network Agent
-   child process with an allowlisted environment.
-5. The result Agent interprets the requested output types and calls its own
-   `create_excel`, `create_pdf`, `create_chart`, or `create_document` tools.
-6. Artifact tools bind values to the same protected rows and schema. The Agent
-   chooses columns, aggregations, chart type, and layout but cannot supply raw
-   values or any free-text title, paragraph, label, annotation, sheet name, or
-   filename. Controlled templates render every word. Numeric claims declare a
-   source column and aggregation and are calculated with arbitrary-precision
-   decimal arithmetic, preserving the source Decimal scale and deterministic
-   average rounding.
-7. The Agent process stages the artifacts, the trusted delivery layer verifies the
-   caller/session/app binding, and Botmux sends them to the signed Lark turn.
-8. The calling model receives only a fixed delivery receipt. Rows, model text,
-   filenames, paths, and file bytes do not cross that boundary.
+1. The calling Agent confirms metrics, time range, filters, grouping, units and
+   timezone, then generates SQL. The calling CLI is not restricted to Codex.
+2. Data MCP validates permissions and read-only policy and executes the approved
+   plan. Result context and schema stay bound to that plan. ClickHouse JSON
+   transport quotes Decimal and 64-bit integers; the Python service also preserves
+   unquoted float tokens defensively, avoiding early numeric rounding.
+3. In single mode the calling model receives the bounded validated result and
+   uses its own ordinary tools to analyze it and produce the requested outputs.
+4. In dual mode raw execution is refused. The MCP server passes the protected
+   result, schema, quality manifest and canonical context over bounded stdio IPC
+   to a separate private-network result Agent with an allowlisted environment.
+5. The internal Agent uses ordinary execution tools and available local libraries
+   for calculations, prose, charts and files. It chooses the presentation and
+   checks its work against the same source result, preserving exact values and
+   nulls. There are no dedicated `create_chart`/`create_excel` business functions,
+   fixed metric counts or controlled prose templates.
+6. Interactive charts reuse the existing Markdown Vega-Lite subset and host
+   VChart conversion. Static images and documents use ordinary file generation.
+   The accepted presentation conventions are recorded in
+   [the baseline](../../docs/accepted-dual-model-baseline-20261201.md); the host
+   checks safety, protocol, capacity and delivery, not business correctness.
+7. Explicit Lark resource work uses the ordinary private tool channel with the
+   host-bound resource identity: bot or user as configured. This is separate
+   from the trusted human query identity. Models cannot change it or substitute
+   personal OAuth for missing bot application permissions. Resource binding,
+   signed ACKs, unknown-effect replay guards and deletion restrictions apply.
+8. The protected host verifies caller/session/app and staged resource bindings,
+   consumes the private delivery envelope, and sends the Agent-authored response
+   and artifacts to the original conversation. The calling model receives only
+   a safe receipt, without protected rows, prose, paths or file bytes.
 
-`continue_query_result_for_user` reuses the caller-bound stored result and does
-not rerun SQL. This keeps analysis and all follow-up artifacts on one snapshot.
-Requested output types require exactly one matching Agent tool call; missing,
-duplicate, extra, oversized, or invalid tool output fails closed. The plugin does
-not expose or call a final-file export endpoint in either mode. In single-model
-mode, the calling model receives the bounded query result and uses its own
-artifact skills.
+`continue_query_result_for_user` reuses the caller-bound stored result without
+rerunning SQL. Requested output types describe genuinely requested artifact
+categories, not dedicated tool calls or business capabilities. Each output
+category can be reserved once per trusted turn. An overlapping reservation
+rejects the whole attempt before processing, with the compatible `rate_limited`
+code, `reason=followup_output_already_reserved` and `task_accepted=false`.
+This is not a timed cooldown or evidence about an earlier task's completion.
+Check safe status; do not automatically retry, forge identity/turn, clear locks,
+or relabel outputs to bypass the guard.
+
+Neither mode uses a Data MCP final-file export endpoint. Delivery success,
+model completion and content acceptance are distinct: a receipt or a tool count
+alone does not prove numeric correctness, visual clarity or client interaction.

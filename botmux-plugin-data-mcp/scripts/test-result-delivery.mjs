@@ -1,3 +1,5 @@
+import {installFakeNativeCli} from './test-native-fixture.mjs';
+import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
@@ -20,6 +22,7 @@ let modelSawAuth = false;
 let modelSawLimitEvidence = false;
 let queryCount = 0;
 let modelFailuresRemaining = 0;
+let nativeTurnFailuresRemaining = 0;
 let ungroundedResponsesRemaining = 0;
 
 const runResult = {
@@ -79,48 +82,18 @@ const modelServer = createServer((req, res) => {
       return;
     }
     const body = Buffer.concat(chunks).toString('utf8');
+    if(req.url==='/tokenize'){modelSawAuth=req.headers.authorization==='Bearer internal-test-key';res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
+    if(nativeTurnFailuresRemaining>0){nativeTurnFailuresRemaining--;res.writeHead(503,{'content-type':'application/json'});res.end('{"error":"PRIVATE_NATIVE_FAILURE_DETAIL"}');return;}
     modelSawSentinel = body.includes(sentinel);
-    modelSawAuth = req.headers.authorization === 'Bearer internal-test-key';
-    const payload = JSON.parse(body);
-    const userContent = payload.messages?.find(message => message.role === 'user')?.content || '{}';
-    const internalResult = JSON.parse(userContent);
-    const manifest = internalResult.result_manifest || {};
-    modelSawLimitEvidence = manifest.truncation_uncertain === true
-      && manifest.user_limit_reached === false
+    const internalResult = JSON.parse(body);
+    const manifest=internalResult.result_manifest || {};
+    modelSawLimitEvidence = manifest.truncation_uncertain === true && manifest.user_limit_reached === false
       && manifest.user_limit_notice === '当前结果仅代表限定范围，不能用于全量汇总。'
       && manifest.limit_notice === '查询结果达到或超出限制（上限 200 行）';
-    res.writeHead(200, { 'content-type': 'application/json' });
-    if (payload.tool_choice === 'required') {
-      const fileCalls = [
-        { id: 'excel', type: 'function', function: { name: 'create_excel', arguments: JSON.stringify({ sheets: [{ columns: ['stat_date', 'amount'] }] }) } },
-        { id: 'chart', type: 'function', function: { name: 'create_chart', arguments: JSON.stringify({ type: 'line', label_column: 'stat_date', value_column: 'amount' }) } },
-        { id: 'pdf', type: 'function', function: { name: 'create_pdf', arguments: JSON.stringify({ claims: [{ operation: 'sum', column: 'amount' }], table_columns: ['stat_date', 'amount'] }) } },
-        { id: 'document', type: 'function', function: { name: 'create_document', arguments: JSON.stringify({ claims: [{ operation: 'sum', column: 'amount' }], table_columns: ['stat_date', 'amount'] }) } },
-      ];
-      const analysisCall = ungroundedResponsesRemaining > 0
-        ? {
-            id: 'analysis', type: 'function',
-            function: {
-              name: 'create_analysis',
-              arguments: JSON.stringify({
-                analysis_markdown: '# 查询结果\n\n{{claim_0}}\n\n假设未来可能达到 999999，需进一步验证。',
-                claims: [{ operation: 'sum', column: 'amount' }],
-              }),
-            },
-          }
-        : { id: 'analysis', type: 'function', function: { name: 'create_analysis', arguments: JSON.stringify({ analysis_markdown: '# 查询结果\n\n{{claim_0}}', claims: [{ operation: 'sum', column: 'amount' }] }) } };
-      if (ungroundedResponsesRemaining > 0) ungroundedResponsesRemaining -= 1;
-      const calls = [
-        ...(internalResult.requested_outputs.includes('analysis') ? [analysisCall] : []),
-        ...fileCalls.filter(call => internalResult.requested_outputs.includes(call.id)),
-      ];
-      res.end(JSON.stringify({
-        id: 'resp_delivery_fixture', model: 'internal-test-model-resolved',
-        choices: [{ message: { content: null, tool_calls: calls } }],
-      }));
-      return;
-    }
-    res.end(JSON.stringify({ choices: [{ message: { content: `${modelOutput}\n\n当前结果仅代表限定范围，不能用于全量汇总。` } }] }));
+    let markdown='# 合成结果\n\namount（合计）：30\n\n当前结果仅代表限定范围，不能用于全量汇总。';
+    if(ungroundedResponsesRemaining>0){ungroundedResponsesRemaining--;markdown+='\n\n假设未来可能达到 999999，需进一步验证。';}
+    if(internalResult.requested_outputs.includes('chart'))markdown+='\n```vega-lite\n'+JSON.stringify({data:{values:[{date:'2026-03-01',amount:10},{date:'2026-03-02',amount:20}]},mark:'line',encoding:{x:{field:'date',type:'nominal'},y:{field:'amount',type:'quantitative'}}})+'\n```';
+    res.writeHead(200, {'content-type':'application/json'});res.end(JSON.stringify({markdown}));
   });
 });
 await new Promise(resolve => modelServer.listen(0, '127.0.0.1', resolve));
@@ -130,6 +103,8 @@ writeFileSync(hostEnvFile, [
   `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${modelAddress.port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/controller`)}`,
   'DATA_MCP_RESULT_MODEL_API_KEY=internal-test-key',
   'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef',
 ].join('\n') + '\n', { mode: 0o600 });
@@ -143,7 +118,7 @@ writeFileSync(missingModelEnvFile, [
 const fake = installFakeBotmux(root);
 function runPlugin(requests, extraEnv = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [join(pluginRoot, 'dist', 'mcp', 'server.js')], {
+    const child = spawn(process.execPath, [process.env.DATA_MCP_TEST_SERVER_ENTRY || join(pluginRoot, 'dist', 'mcp', 'server.js')], {
       cwd: pluginRoot,
       env: fake.env({
         BOTMUX_SESSION_ID: 'session_result_delivery_test',
@@ -339,7 +314,7 @@ if (retainedPaths.length !== 3 || retainedPaths.some(path => !existsSync(path)))
   throw new Error('failed delivery artifacts must survive process shutdown for bounded recovery');
 }
 
-modelFailuresRemaining = 2;
+modelFailuresRemaining = 1;
 const agentFailure = await runPlugin([{
   name: 'deliver_query_result_for_user',
   arguments: {
@@ -356,10 +331,10 @@ if (toolPayload(agentFailure[0]).status !== 'delivered'
 }
 const analysisFallbackCard = latestSend()?.content || '';
 if (!analysisFallbackCard.includes('result_agent_http_503')
-  || !analysisFallbackCard.includes('2026-03-01')
-  || !analysisFallbackCard.includes('可信原始结果')
+  || analysisFallbackCard.includes(sentinel)
+  || !analysisFallbackCard.includes('没有可用的业务分析')
   || !analysisFallbackCard.includes('**数据口径**：')) {
-  throw new Error('analysis model failure hid the successful trusted query result');
+  throw new Error('analysis model failure hid the successful trusted query result: '+analysisFallbackCard);
 }
 
 ungroundedResponsesRemaining = 1;
@@ -416,56 +391,12 @@ if (toolPayload(missingModel[0]).status !== 'delivered') {
 }
 const auditRows = readFileSync(join(pluginHome, 'active-results-v1', 'audit.jsonl'), 'utf8')
   .trim().split('\n').filter(Boolean).map(JSON.parse);
-if (!auditRows.some(row => row.status === 'result_agent_http_503'
-  && row.stage === 'result_agent'
-  && row.action === 'model_request'
-  && row.error_code === 'result_agent_http_503'
-  && row.query_id === 'q_internal'
-  && row.model_attempt_count === 2
-  && row.model_retries_used === 1
-  && row.model_repair_count === 0)) {
-  throw new Error('first-turn result Agent failure did not emit actionable safe audit detail');
-}
-if (!auditRows.some(row => row.status === 'result_agent_not_configured'
-  && row.stage === 'result_agent'
-  && row.action === 'model_config'
-  && row.error_code === 'result_agent_not_configured'
-  && row.query_id === 'q_internal')) {
-  throw new Error('missing result model did not emit its exact safe audit detail');
-}
-if (!auditRows.some(row => row.status === 'result_agent_succeeded'
-  && row.stage === 'result_agent'
-  && row.action === 'model_request'
-  && row.query_id === 'q_internal'
-  && row.model_id === 'internal-test-model'
-  && row.response_model === 'internal-test-model-resolved'
-  && /^[a-f0-9]{16}$/.test(row.endpoint_host_hash)
-  && /^[a-f0-9]{16}$/.test(row.request_id_hash)
-  && /^result-agent-tool-contract-v\d+$/u.test(row.prompt_template_version)
-  && /^[a-f0-9]{64}$/.test(row.prompt_template_hash)
-  && /^[a-f0-9]{64}$/.test(row.input_hash)
-  && /^[a-f0-9]{64}$/.test(row.output_hash)
-  && row.input_row_count === 2
-  && row.http_status === 200
-  && Number.isSafeInteger(row.latency_ms))) {
-  throw new Error('successful result Agent call did not emit the complete privacy-safe audit trace');
-}
-if (!auditRows.some(row => row.status === 'result_agent_succeeded'
-  && row.model_attempt_count === 1
-  && row.model_repair_count === 0
-  && row.analysis_redaction_used !== true)) {
-  throw new Error('free analysis should succeed without numeric censorship or repair retries');
-}
-if (!auditRows.some(row => row.status === 'result_agent_http_503'
-  && row.model_id === 'internal-test-model'
-  && /^[a-f0-9]{16}$/.test(row.endpoint_host_hash)
-  && /^result-agent-tool-contract-v\d+$/u.test(row.prompt_template_version)
-  && /^[a-f0-9]{64}$/.test(row.input_hash)
-  && row.input_row_count === 2
-  && row.http_status === 503
-  && Number.isSafeInteger(row.latency_ms))) {
-  throw new Error('failed result Agent call did not emit its privacy-safe request trace');
-}
+// Fake CLI transport does not expose provider usage. Preserve unknown counts;
+// retain fixed status/query correlation and the no-business-values audit fence.
+if (!auditRows.some(row=>row.status==='result_agent_http_503' && row.error_code==='result_agent_http_503' && row.query_id==='q_internal'))throw new Error('provider failure audit lost its safe status');
+if (!auditRows.some(row=>row.status==='result_agent_not_configured' && row.action==='model_config' && row.error_code==='result_agent_not_configured'))throw new Error('missing configuration audit lost its safe category');
+if (!auditRows.some(row=>row.status==='result_agent_succeeded' && row.model_id==='internal-test-model' && row.prompt_template_version==='result-agent-native-cli-v1' && row.input_row_count===2 && row.execution_strategy==='direct'))throw new Error('native success audit lost its safe trace');
+if ([sentinel,'internal-test-key',root].some(value=>JSON.stringify(auditRows).includes(value)))throw new Error('safe audit leaked a protected value');
 if (!latestSend()?.content?.includes('result_agent_not_configured')
   || JSON.stringify(missingModel[0]).includes('CONFIDENTIAL_BUSINESS_ROW_7319')) {
   throw new Error('missing-model reply did not explain the safe error or exposed raw rows');
@@ -479,7 +410,7 @@ const protectedReplies = await runPlugin([{
   name: 'deliver_query_result_for_user', arguments: { sql: 'SELECT amount FROM fixture', query_plan_id: 'protected-host-plan',
     requested_outputs: ['analysis', 'excel', 'chart'], question: 'return the synthetic analysis and file' },
   _meta: { botmuxTrustedCaller: protectedCaller },
-}], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' });
+}], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only', BOTMUX_PLUGIN_ID: 'data-mcp-test-clone' });
 const envelope = protectedReplies[0]?.result?._meta?.botmuxHostDelivery;
 if (envelope?.readPolicy !== 'receipt-only' || envelope.schemaVersion !== 1 || !envelope.markdown
   || !envelope.files?.some(file => file.path.endsWith('.xlsx'))) throw new Error('protected result did not enter host protocol: ' + JSON.stringify({ status: toolPayload(protectedReplies[0]).status, error_code: toolPayload(protectedReplies[0]).error_code, envelope: !!envelope, files: envelope?.files?.length }));
@@ -488,9 +419,16 @@ if (JSON.stringify(protectedReplies[0].result.content).includes(modelOutput)
   || JSON.stringify(protectedReplies[0].result.content).includes(sentinel)) throw new Error('MCP public content exposed private result');
 if (envelope.files.some(file => !existsSync(file.path))) throw new Error('plugin deleted files before host custody transfer');
 const hostStatus = toolPayload((await runPlugin([{ name: 'get_query_delivery_status_for_user', arguments: {},
-  _meta: { botmuxTrustedCaller: protectedCaller } }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only' }))[0]);
+  _meta: { botmuxTrustedCaller: protectedCaller } }], { DATA_MCP_RESULT_DELIVERY_READ_POLICY: 'receipt-only', BOTMUX_PLUGIN_ID: 'data-mcp-test-clone' }))[0]);
 if (hostStatus.status !== 'host_status_required' || hostStatus.deliveryId !== envelope.deliveryId
   || hostStatus.next_action !== 'botmux_result_delivery_status') throw new Error('plugin confused handoff with provider success');
+assert.equal(hostStatus.pluginId,'data-mcp-test-clone');
+nativeTurnFailuresRemaining=1;
+const failedNativeCaller={...protectedCaller,turnId:'om_native_start_failure'};
+const nativeFailure=await runPlugin([{name:'deliver_query_result_for_user',arguments:{sql:'SELECT amount FROM fixture',query_plan_id:'native-failure',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'});
+const failureState=toolPayload((await runPlugin([{name:'get_query_delivery_status_for_user',arguments:{},_meta:{botmuxTrustedCaller:failedNativeCaller}}],{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',BOTMUX_PLUGIN_ID:'data-mcp-test-clone'}))[0]);assert.equal(failureState.status,'host_status_required',JSON.stringify(failureState));
+assert.equal(failureState.analysis.error_code,'result_agent_cli_turn_failed');
+assert(!JSON.stringify(nativeFailure).includes('PRIVATE_NATIVE_FAILURE_DETAIL'));
 
 modelServer.close();
 serviceServer.close();

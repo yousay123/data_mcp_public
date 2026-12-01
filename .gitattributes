@@ -1,0 +1,2 @@
+# Stored unified patches contain mandatory single-space blank context lines.
+docs/patches/*.patch -whitespace

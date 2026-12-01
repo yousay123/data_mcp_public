@@ -1,0 +1,53 @@
+// Authorization/state components only. No model, service, SQL or Base fixture.
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { ResultStore } from '../src/mcp/result-store.js';
+import { resultExternalToolPolicy } from '../src/mcp/external-tool-policy.js';
+if (process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('fenced_runtime_required');
+const root=mkdtempSync(join(tmpdir(),'effect-state-'));
+const identity={appId:'app-component',unionId:'union-component',sessionId:'session-component'};
+let clock=1_900_000_000_000; const originalNow=Date.now;Date.now=()=>clock;
+const config={pluginHome:root,secret:'component-only-secret-'.repeat(2),config:{idleTtlMs:10000,absoluteTtlMs:100000}};
+const create=()=>new ResultStore(config),revision=r=>({version:r.version,generationId:r.generationId});
+let store=create();
+let scenario=0;
+const fresh=()=>{identity.sessionId='session-component-'+(++scenario);return revision(store.put(identity,{state:'pending'}));};
+try{
+ let rev=fresh(),calls=0;
+ let policy=resultExternalToolPolicy(store,identity,rev);
+ await assert.rejects(policy.wrap(async()=>{calls++;throw new Error('component_ack_lost');})({}),/ack_lost/);
+ assert.equal(calls,1);
+ store=create();
+ const replaced=store.put(identity,{state:'new-generation'});rev=revision(replaced);
+ policy=resultExternalToolPolicy(store,identity,rev,{recover:true});
+ assert.equal(policy.blocked,true);assert.equal(policy.wrap(async()=>{calls++;}),undefined);assert.equal(policy.complete(),true);
+ assert.equal(store.effectState(identity,rev).pending,true);
+ // A later local-only success must not erase the older unresolved lease.
+ policy=resultExternalToolPolicy(store,identity,rev,{recover:true});assert.equal(policy.complete(),true);assert.equal(calls,1);
+ rev=fresh();policy=resultExternalToolPolicy(store,identity,rev);
+ await policy.wrap(async()=>({effectsPossible:false,exitCode:1}))({});
+ assert.equal(store.effectState(identity,rev).pending,false);
+ assert.equal(policy.complete(),false);
+ rev=fresh();policy=resultExternalToolPolicy(store,identity,rev);
+ await policy.wrap(async()=>({effectsPossible:true,exitCode:0}))({});
+ assert.equal(store.effectState(identity,rev).pending,true);
+ assert.equal(policy.complete(),false);assert.equal(resultExternalToolPolicy(store,identity,rev,{recover:true}).blocked,false);
+ rev=fresh();const first=resultExternalToolPolicy(store,identity,rev),second=resultExternalToolPolicy(store,identity,rev);
+ await first.wrap(async()=>({effectsPossible:true,exitCode:0}))({});
+ await assert.rejects(second.wrap(async()=>{calls++;return {effectsPossible:true};})({}),/outcome_unknown/);
+ assert.equal(second.complete(),true);assert.equal(first.complete(),false);
+ rev=fresh();policy=resultExternalToolPolicy(store,identity,rev);store.put(identity,{state:'replacement'});
+ await assert.rejects(policy.wrap(async()=>{calls++;})({}),/version_changed/);assert.equal(calls,1);
+ rev=fresh();store.audit(identity,'turn-component','',rev.version,'delivery_receipt',clock,{generationId:rev.generationId,analysisOutcome:{status:'degraded',errorCode:'result_agent_external_tool_outcome_unknown'},deliveryReceipt:{deliveryId:'data-result-11111111-1111-4111-8111-111111111111',status:'pending'}});
+ assert.equal(resultExternalToolPolicy(store,identity,rev,{recover:true}).blocked,true);
+ store.audit(identity,'local-completion','',rev.version,'delivery_receipt',clock,{generationId:rev.generationId,analysisOutcome:{status:'completed'},deliveryReceipt:{deliveryId:'data-followup-22222222-2222-4222-8222-222222222222',status:'pending'}});
+ store=create();assert.equal(resultExternalToolPolicy(store,identity,rev,{recover:true}).blocked,true);
+ rev=fresh();const r=store.replaceIfVersion(identity,rev,{state:'opaque'.repeat(10000)});rev=revision(r);
+ const path=store.recordPath(store.binding(identity).bindingKey),before=JSON.parse(readFileSync(path)).payload;
+ policy=resultExternalToolPolicy(store,identity,rev);await policy.wrap(async()=>({effectsPossible:true,exitCode:0}))({});policy.complete();
+ assert.deepEqual(JSON.parse(readFileSync(path)).payload,before);
+ clock+=11000;assert.throws(()=>resultExternalToolPolicy(store,identity,rev,{recover:true}),/version_changed/);
+ console.log('external tool policy passed: durable unknown lease, no external recovery tool, local completion retains unknown, no-effect release, own settlement, concurrent owner, new generation, legacy receipt migration, encoded preservation and expiry');
+}finally{Date.now=originalNow;rmSync(root,{recursive:true,force:true});}

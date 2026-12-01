@@ -1,6 +1,8 @@
+import {installFakeNativeCli} from './test-native-fixture.mjs';
+import assert from 'node:assert/strict';
 import { createServer, request as httpRequest } from 'node:http';
 import { spawn } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -113,38 +115,12 @@ const model = createServer((req, res) => {
   req.on('data', chunk => chunks.push(chunk));
   req.on('end', () => {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if(req.url==='/tokenize'){jsonResponse(res,{count:100,max_model_len:262144});return;}
     if (!JSON.stringify(body).includes(rowSentinel)) throw new Error('internal model did not receive stored synthetic row');
     if (JSON.stringify(body).includes('CAS_REPLACE_SYNTHETIC')) mutateActiveResultDuringModelCall?.();
     modelPayloads.push(body);
     modelCalls += 1;
-    if (body.tool_choice === 'required') {
-      const tools = (body.tools ?? []).map(tool => tool.function?.name);
-      if (!tools.includes('create_excel')) throw new Error('internal result Agent did not receive Excel tool');
-      const content = JSON.parse(body.messages.find(message => message.role === 'user').content);
-      const analysis = content.requested_outputs.includes('analysis');
-      const scenario = content.result_manifest.columns.some(column => column.name === 'scenario_marker');
-      jsonResponse(res, { choices: [{ message: {
-        content: null,
-        tool_calls: [{
-          id: analysis ? 'call_analysis_followup' : 'call_excel_followup', type: 'function',
-          function: {
-            name: analysis ? 'create_analysis' : 'create_excel',
-            arguments: JSON.stringify(analysis ? {
-              analysis_markdown: scenario ? '# 并发结果\n\n{{fact_0}}' : '# 合成结果\n\n{{fact_0}}',
-              facts: [{
-                row_index: 0,
-                column: scenario ? 'scenario_marker' : 'synthetic_value',
-                label: scenario ? '场景' : '结果值',
-              }],
-            } : {
-              sheets: [{ columns: ['synthetic_value'] }],
-            }),
-          },
-        }],
-      } }] });
-      return;
-    }
-    jsonResponse(res, { choices: [{ message: { content: modelOutput } }] });
+    jsonResponse(res,{markdown:'# 合成结果\n\n'+(body.rows[0].scenario_marker||modelOutput)});
   });
 });
 await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
@@ -156,11 +132,14 @@ writeFileSync(hostEnvFile, [
   `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${modelAddress.port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)}`,
   `DATA_MCP_RESULT_BINDING_HMAC_KEY=${bindingSecret}`,
 ].join('\n') + '\n', { mode: 0o600 });
 
-function spawnPlugin(sessionId, envFile = hostEnvFile) {
-  const child = spawn(process.execPath, [join(pluginRoot, 'dist', 'mcp', 'server.js')], {
+function spawnPlugin(sessionId, envFile = hostEnvFile, hook) {
+  const entry=process.env.DATA_MCP_TEST_SERVER_ENTRY || join(pluginRoot, hook?'src':'dist', 'mcp', 'server.js');
+  const child = spawn(process.execPath, [...(hook?['--import',hook]:[]),entry], {
     cwd: pluginRoot,
     env: fakeBotmux.env({
       BOTMUX_SESSION_ID: sessionId,
@@ -276,11 +255,7 @@ if (toolPayload(followup).status !== 'delivered') {
   throw new Error('follow-up internal-model result was not directly delivered');
 }
 const callsAfterFollowup = modelCalls;
-
-const repeated = await plugin.call('continue_query_result_for_user', { question: 'repeat' }, followupCaller);
-if (!JSON.stringify(repeated).includes('rate_limited') || modelCalls !== callsAfterFollowup) {
-  throw new Error('per-turn follow-up limit failed');
-}
+const queriesAfterFollowup = runQueryCalls;
 
 const liveStore = new ResultStore({ pluginHome, secret: bindingSecret });
 const liveIdentity = {
@@ -288,6 +263,22 @@ const liveIdentity = {
   appId: callerA.requestLarkAppId,
   sessionId: 'session-synthetic-a',
 };
+const resultBeforeRejection = liveStore.read(liveIdentity);
+for (const outputs of [['analysis'], ['analysis', 'chart']]) {
+  const repeated = toolPayload(await plugin.call('continue_query_result_for_user', {
+    question: 'repeat', requested_outputs: outputs,
+  }, followupCaller));
+  assert.equal(repeated.status, 'rate_limited');
+  assert.equal(repeated.error_code, 'rate_limited');
+  assert.equal(repeated.reason, 'followup_output_already_reserved');
+  assert.equal(repeated.task_accepted, false);
+  assert.equal(repeated.retry_after, undefined);
+  assert.equal(modelCalls, callsAfterFollowup, 'rejected attempt must not start model processing');
+  assert.equal(runQueryCalls, queriesAfterFollowup, 'rejected attempt must not re-query');
+  assert.deepEqual(liveStore.read(liveIdentity), resultBeforeRejection, 'rejection must not update the cached result');
+  assert(!JSON.stringify(repeated).includes(rowSentinel));
+  assert(!JSON.stringify(repeated).includes(modelSentinel));
+}
 mutateActiveResultDuringModelCall = () => {
   const current = liveStore.read(liveIdentity);
   if (current.status !== 'active') throw new Error('CAS fixture could not find active result');
@@ -295,8 +286,10 @@ mutateActiveResultDuringModelCall = () => {
 };
 const sendsBeforeStale = readFileSync(botmuxLog, 'utf8').trim().split('\n').filter(Boolean)
   .map(JSON.parse).filter(row => row.args[0] === 'send').length;
+const outbound = join(pluginHome, 'outbound');
+const filesBeforeStale = readdirSync(outbound).sort();
 const staleFollowup = await plugin.call('continue_query_result_for_user', {
-  question: 'CAS_REPLACE_SYNTHETIC', output_mode: 'analysis',
+  question: 'CAS_REPLACE_SYNTHETIC', requested_outputs: ['excel'],
 }, { ...callerA, turnId: 'om_cas_replace' });
 mutateActiveResultDuringModelCall = undefined;
 if (!JSON.stringify(staleFollowup).includes('result_superseded')
@@ -304,6 +297,39 @@ if (!JSON.stringify(staleFollowup).includes('result_superseded')
   || readFileSync(botmuxLog, 'utf8').trim().split('\n').filter(Boolean)
     .map(JSON.parse).filter(row => row.args[0] === 'send').length !== sendsBeforeStale) {
   throw new Error('result replacement during follow-up did not fail closed');
+}
+
+assert.deepEqual(readdirSync(outbound).sort(), filesBeforeStale, 'superseded follow-up left uncommitted attachments');
+
+// Preparation owns attachments until successful handoff, even when audit or
+// persistence fails after writing. Faults target real components, not mock returns.
+for(const scenario of ['cas','audit_success','audit_requested','audit_always','cas_audit_failed','touch_rename','touch_after_rename']){
+ const session='followup-fault-'+scenario,identity={...liveIdentity,sessionId:session};
+ const base=liveStore.put(identity,liveStore.read(liveIdentity).record.payload);
+ const arm=join(root,scenario+'.armed'),trace=join(root,scenario+'.trace'),hook=join(root,scenario+'.hook.mjs');
+ writeFileSync(hook,`
+ import fs from 'node:fs';import {syncBuiltinESMExports} from 'node:module';
+ import {ResultStore} from ${JSON.stringify(new URL('../src/mcp/result-store.js',import.meta.url).href)};
+ const scenario=${JSON.stringify(scenario)},arm=${JSON.stringify(arm)},trace=${JSON.stringify(trace)};
+ const record=x=>fs.appendFileSync(trace,JSON.stringify(x)+'\\n'),armed=()=>fs.existsSync(arm);
+ const audit=ResultStore.prototype.audit;
+ ResultStore.prototype.audit=function(...args){const phase=args[4];if(armed()&&((scenario==='audit_success'&&phase==='result_agent_succeeded')||(scenario==='audit_requested'&&phase==='delivery_requested')||scenario==='audit_always'||(scenario==='cas_audit_failed'&&phase==='result_superseded'))){record({fault:'audit',phase});throw Error('SYNTHETIC_INTERNAL_AUDIT');}return audit.apply(this,args);};
+ const rename=fs.renameSync;fs.renameSync=function(a,b){if(armed()&&scenario.startsWith('touch_')&&String(b).includes('/records/')){record({fault:'rename',writtenBytes:fs.statSync(a).size});if(scenario==='touch_after_rename')rename(a,b);throw Error('SYNTHETIC_INTERNAL_WRITE');}return rename(a,b);};syncBuiltinESMExports();
+ `);
+ const beforeFiles=readdirSync(outbound).sort(),beforeSends=readFileSync(botmuxLog,'utf8'),beforeRuns=runQueryCalls;
+ mutateActiveResultDuringModelCall=()=>{if(scenario==='cas'||scenario==='cas_audit_failed')liveStore.put(identity,base.payload);writeFileSync(arm,'armed');};
+ const faultPlugin=spawnPlugin(session,hostEnvFile,hook);
+ try{
+  const response=await faultPlugin.call('continue_query_result_for_user',{question:'CAS_REPLACE_SYNTHETIC',requested_outputs:['excel']},{...callerA,turnId:'om_'+scenario});
+  assert.equal(toolPayload(response).error_code,['cas','cas_audit_failed'].includes(scenario)?'result_superseded':'delivery_failed');
+  assert.deepEqual(readdirSync(outbound).sort(),beforeFiles,scenario+': unsubmitted attachment leaked');
+  assert.equal(readFileSync(botmuxLog,'utf8'),beforeSends,scenario+': must not send');assert.equal(runQueryCalls,beforeRuns,scenario+': must not requery');
+  assert(!JSON.stringify(response).includes('SYNTHETIC_INTERNAL_'));assert(!JSON.stringify(response).includes(rowSentinel));
+  const reopened=new ResultStore({pluginHome,secret:bindingSecret}).read(identity);assert.equal(reopened.status,'active');assert.deepEqual(reopened.record.payload,base.payload);
+  const events=existsSync(trace)?readFileSync(trace,'utf8').trim().split('\n').map(JSON.parse):[];
+  if(scenario!=='cas')assert(events.length>0,'injection must actually fire');if(scenario==='audit_always')assert.equal(events.length,2);
+  if(scenario.startsWith('touch_'))assert(events[0].writtenBytes>0,'failure must follow a real partial write');
+ }finally{mutateActiveResultDuringModelCall=undefined;await faultPlugin.close();}
 }
 
 const callerB = { ...callerA, requestUserUnionId: 'on_synthetic_b', turnId: 'om_user_b' };
@@ -343,20 +369,9 @@ if (plugin.stderr().includes(rowSentinel) || plugin.stderr().includes(modelSenti
   throw new Error('plugin stderr contains result data or internal-model output');
 }
 if (modelPayloads.length < 2) throw new Error('internal model was not called for initial and follow-up analysis');
-const followupModelPayload = JSON.stringify(modelPayloads[1]);
-for (const expected of [
-  '\\"rows_before_limit_at_least\\":1',
-  '\\"effective_limit\\":200',
-  '\\"truncation_uncertain\\":true',
-  '\\"user_limit_reached\\":false',
-  '\\"user_limit_notice\\":\\"当前结果仅代表限定范围，不能用于全量汇总。\\"',
-  '\\"limit_notice\\":\\"查询结果达到或超出限制（上限 200 行）\\"',
-  '\\"limit_injected\\":true',
-  '\\"limit_capped\\":false',
-]) {
-  if (!followupModelPayload.includes(expected)) {
-    throw new Error(`stored follow-up result lost limit evidence: ${expected}`);
-  }
+const manifest=modelPayloads[1].result_manifest;
+for(const [key,value]of Object.entries({rows_before_limit_at_least:1,effective_limit:200,truncation_uncertain:true,user_limit_reached:false,user_limit_notice:'当前结果仅代表限定范围，不能用于全量汇总。',limit_notice:'查询结果达到或超出限制（上限 200 行）',limit_injected:true,limit_capped:false})){
+ if(manifest[key]!==value)throw new Error('stored native follow-up lost limit evidence: '+key);
 }
 
 const sendsBeforeConcurrent = readFileSync(botmuxLog, 'utf8').trim().split('\n').filter(Boolean)
@@ -422,6 +437,8 @@ writeFileSync(lowQuotaFile, [
   `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${modelAddress.port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)}`,
   `DATA_MCP_RESULT_BINDING_HMAC_KEY=${bindingSecret}`,
   'DATA_MCP_RESULT_MAX_BYTES=256',
 ].join('\n') + '\n', { mode: 0o600 });
@@ -458,6 +475,8 @@ writeFileSync(missingKeyFile, [
   `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${modelAddress.port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)}`,
 ].join('\n') + '\n', { mode: 0o600 });
 const missingKey = spawnPlugin('session-missing-key', missingKeyFile);
 const callsBeforeMissingKey = { query: runQueryCalls, model: modelCalls };
@@ -674,16 +693,34 @@ if (parseResultModelTestException(
   throw new Error('test endpoint exception longer than 60 days was accepted');
 }
 
-const resultAgentSource = readFileSync(join(pluginRoot, 'src', 'result-agent', 'runtime.js'), 'utf8');
-if (!resultAgentSource.includes(
-  "testException: runtimeConfig.value('DATA_MCP_RESULT_MODEL_TEST_EXCEPTION'),",
-)) {
-  throw new Error('result model test exception is not wired from host configuration');
-}
-if (!resultAgentSource.includes('const req = transport(config.endpoint, {')
-  || !resultAgentSource.includes('lookup: pinnedModelLookup(pinned.address, pinned.family),')) {
-  throw new Error('result model transport is not wired to the validated pinned DNS address');
-}
+// Exercise the actual runtime network boundary; harmless formatting changes
+// must not invalidate the private-network and pinned-DNS behavior checks.
+const httpModule = (await import('node:http')).default;
+const dnsModule = (await import('node:dns/promises')).default;
+const {syncBuiltinESMExports} = await import('node:module');
+const {runInternalResultAgent} = await import('../src/result-agent/runtime.js');
+const realRequest=httpModule.request, realLookup=dnsModule.lookup;
+const runtimeHost='synthetic-runtime.example'; let runtimeRequests=0, exceptionEvents=0;
+const runtimeConfig={DATA_MCP_RESULT_MODEL_ENDPOINT:`http://${runtimeHost}/v1/chat/completions`,DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS:runtimeHost,DATA_MCP_RESULT_MODEL:'synthetic-runtime-network',DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT:`http://${runtimeHost}/tokenize`,DATA_MCP_RESULT_CLI_BIN:installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)};
+const runtimeColumns=[{name:'synthetic_value',type:'String'}];
+const runtimeOptions={taskId:'12121212-1212-4212-8212-121212121212',result:{status:'success',datasource:'tchouse-c',rows:[{synthetic_value:rowSentinel}],row_count:1,columns:runtimeColumns,result_context:canonicalContext(runtimeColumns)},question:'Synthetic network boundary test',requestedOutputs:['analysis'],pluginHome:root,runtimeConfig:{value:key=>runtimeConfig[key]},onTestExceptionUsed:()=>{exceptionEvents++;}};
+try {
+  dnsModule.lookup=async(host,...args)=>host===runtimeHost?[{address:'203.0.113.10',family:4}]:realLookup(host,...args);
+  httpModule.request=function(url,options,callback){
+    if(url.hostname!==runtimeHost)return realRequest.call(this,url,options,callback);
+    options.lookup(runtimeHost,{},(error,address,family)=>{if(error||address!=='203.0.113.10'||family!==4)throw new Error('runtime request did not pin validated DNS');});
+    runtimeRequests++;
+    // A local responder replaces the wire target; no public network request.
+    return realRequest.call(this,new URL(`http://127.0.0.1:${modelAddress.port}${url.pathname}`),options,callback);
+  };
+  syncBuiltinESMExports();
+  let blocked;try{await runInternalResultAgent(runtimeOptions);}catch(error){blocked=error;}
+  if(blocked?.message!=='result_model_network_not_private'||runtimeRequests!==0)throw new Error('runtime accepted unapproved public model host');
+  const expiry=new Date(Date.now()+24*60*60*1000).toISOString().slice(0,10);
+  runtimeConfig.DATA_MCP_RESULT_MODEL_TEST_EXCEPTION=`host=${runtimeHost};ip=203.0.113.10;expires=${expiry}`;
+  const accepted=await runInternalResultAgent(runtimeOptions);
+  if(accepted.audit.status!=='succeeded'||runtimeRequests!==1||exceptionEvents!==1)throw new Error('runtime test exception was not applied and audited');
+} finally {httpModule.request=realRequest;dnsModule.lookup=realLookup;syncBuiltinESMExports();}
 
 const warningEnvFile = join(root, 'test-exception-warning.env');
 writeFileSync(warningEnvFile, [
@@ -704,6 +741,8 @@ writeFileSync(publicEndpointFile, [
   'DATA_MCP_RESULT_MODEL_ENDPOINT=http://198.18.0.1/v1/chat/completions',
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=198.18.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  'DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://198.18.0.1/tokenize',
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)}`,
   `DATA_MCP_RESULT_BINDING_HMAC_KEY=${bindingSecret}`,
 ].join('\n') + '\n', { mode: 0o600 });
 const publicEndpoint = spawnPlugin('session-public-endpoint', publicEndpointFile);
@@ -717,9 +756,9 @@ if (toolPayload(publicDenied).status !== 'delivered') {
 await publicEndpoint.close();
 const publicFailureCard = latestBotmuxContent();
 if (!publicFailureCard.includes('result_model_network_not_private')
-  || !publicFailureCard.includes('可信原始结果')
-  || !publicFailureCard.includes(rowSentinel)) {
-  throw new Error('non-private model endpoint did not fail closed while preserving the authorized query result');
+  || publicFailureCard.includes(rowSentinel)
+  || /^\s*\|/m.test(publicFailureCard)) {
+  throw new Error('non-private model endpoint failure exposed raw rows or lost diagnosis');
 }
 
 let redirectHits = 0;
@@ -736,6 +775,8 @@ writeFileSync(redirectEndpointFile, [
   `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${redirectAddress.port}/redirect`,
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=internal-test-model',
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${redirectAddress.port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`)}`,
   `DATA_MCP_RESULT_BINDING_HMAC_KEY=${bindingSecret}`,
 ].join('\n') + '\n', { mode: 0o600 });
 const redirected = spawnPlugin('session-redirect-endpoint', redirectEndpointFile);
@@ -751,9 +792,9 @@ if (toolPayload(redirectDenied).status !== 'delivered'
 await redirected.close();
 const redirectFailureCard = latestBotmuxContent();
 if (!redirectFailureCard.includes('result_agent_http_302')
-  || !redirectFailureCard.includes('可信原始结果')
-  || !redirectFailureCard.includes(rowSentinel)) {
-  throw new Error('model redirect did not fail closed while preserving the authorized query result');
+  || redirectFailureCard.includes(rowSentinel)
+  || /^\s*\|/m.test(redirectFailureCard)) {
+  throw new Error('model redirect failure exposed raw rows or lost diagnosis');
 }
 redirect.close();
 

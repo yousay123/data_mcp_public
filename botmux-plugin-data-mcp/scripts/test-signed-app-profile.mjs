@@ -1,3 +1,4 @@
+import {installFakeNativeCli} from './test-native-fixture.mjs';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import {
@@ -78,31 +79,10 @@ const model = createServer((req, res) => {
   req.on('data', chunk => chunks.push(chunk));
   req.on('end', () => {
     const bodyText = Buffer.concat(chunks).toString('utf8');
+    if(req.url==='/tokenize'){modelAuthorization=req.headers.authorization;jsonResponse(res,{count:100,max_model_len:262144});return;}
     if (!bodyText.includes(rowSentinel)) throw new Error('selected profile model did not receive synthetic result');
-    const body = JSON.parse(bodyText);
-    modelAuthorization = req.headers.authorization;
     modelCalls += 1;
-    if (body.tool_choice === 'required') {
-      const content = JSON.parse(body.messages.find(message => message.role === 'user').content);
-      const analysis = content.requested_outputs.includes('analysis');
-      jsonResponse(res, { choices: [{ message: {
-        content: null,
-        tool_calls: [{
-          id: analysis ? 'call_signed_analysis' : 'call_signed_excel', type: 'function',
-          function: {
-            name: analysis ? 'create_analysis' : 'create_excel',
-            arguments: JSON.stringify(analysis ? {
-              analysis_markdown: '# 查询结果\n\n{{fact_0}}',
-              facts: [{ row_index: 0, column: 'synthetic_value', label: '结果值' }],
-            } : {
-              sheets: [{ columns: ['synthetic_value'] }],
-            }),
-          },
-        }],
-      } }] });
-      return;
-    }
-    jsonResponse(res, { choices: [{ message: { content: modelSentinel } }] });
+    jsonResponse(res,{markdown:modelSentinel});
   });
 });
 await new Promise(resolvePromise => model.listen(0, '127.0.0.1', resolvePromise));
@@ -130,6 +110,8 @@ function completeProfileLines(overrides = {}) {
     DATA_MCP_RESULT_MODEL_ENDPOINT: `http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
     DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS: '127.0.0.1',
     DATA_MCP_RESULT_MODEL: 'signed-profile-model',
+    DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT: `http://127.0.0.1:${modelAddress.port}/tokenize`,
+    DATA_MCP_RESULT_CLI_BIN: installFakeNativeCli(root,`http://127.0.0.1:${modelAddress.port}/model`),
     DATA_MCP_RESULT_MODEL_API_KEY: 'synthetic-profile-api-key',
     ...overrides,
   };
@@ -277,7 +259,7 @@ const initial = await plugin.call('deliver_query_result_for_user', {
 if (toolPayload(initial).status !== 'delivered'
   || JSON.stringify(initial.result?.content).includes(rowSentinel)
   || modelAuthorization !== 'Bearer synthetic-profile-api-key') {
-  throw new Error('initial analysis did not use the selected model profile safely');
+  throw new Error('initial analysis did not use selected profile: '+JSON.stringify({result:toolPayload(initial),auth:modelAuthorization}));
 }
 
 const followup = await plugin.call('continue_query_result_for_user', {

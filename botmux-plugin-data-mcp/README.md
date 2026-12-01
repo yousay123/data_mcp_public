@@ -2,6 +2,9 @@
 
 Botmux plugin for identity-bound Data MCP access.
 
+当前部署、Python 依赖、参数文件、按 Bot 切换与宿主前置条件见
+[双模型部署与更新说明](../docs/dual-model-deployment.md)。
+
 This source repository is public. Deployment-specific endpoints, credentials,
 database names, table names, business definitions, and prompts must stay in
 host-only configuration and must never be committed here.
@@ -53,7 +56,8 @@ already-active turn from using that turn's preserved caller identity.
 
 Trusted artifact delivery is one-shot. The internal result Agent runs in a
 separate child process with an allowlisted environment, selects and invokes the
-Excel/PDF/chart/document tool, and stages atomic outbound files;
+ordinary tools and local libraries needed for the requested analysis and
+artifacts, and stages outbound files;
 the Botmux host consumes it into bounded memory and removes the staged source
 before any send. Plugin shutdown cleans files still owned by that process, and
 startup removes abandoned Data MCP artifacts older than 15 minutes.
@@ -135,7 +139,7 @@ Environment contract:
   Default: `single`. Validated query rows enter the calling model in single mode;
   that model analyzes and creates requested artifacts. Result model configuration
   alone does not enable dual mode.
-  `dual` is an explicit test opt-in: raw execution is refused and the isolated
+  `dual` is an explicit host opt-in: raw execution is refused and the isolated
   result model delivers results using the existing host protection contract.
   Failure never automatically switches between modes.
   Apply through per-bot `pluginRuntime.data-mcp.env.DATA_MCP_MODEL_MODE` and reload
@@ -166,25 +170,15 @@ Environment contract:
   - Internal model name.
 - `DATA_MCP_RESULT_MODEL_API_KEY`
 
-结果代理在独立子进程中运行，单独最多 300 秒；首次查询的“查库 + 结果生成”共享
-330 秒准备预算，其中固定预留 30 秒用于进入飞书直投阶段，查询耗时会从结果代理预算中扣除。
-飞书 transport 使用独立的有界超时，不计入这 330 秒准备预算。结果代理预算刻意短于 BotMux 工具调用超时，
-使超时能在插件内被记录为 `result_agent_timeout`，而不是由外层先中断并留下执行状态不明。
-模型单次请求默认最多等待 140 秒；网络错误、超时、408、425、429 和 5xx 默认最多尝试
-2 次并做有界退避。工具参数、可选引用或结果协议无效时，结果代理会把
-安全错误码反馈给模型，最多纠正 2 次。分析正文不再使用数字白名单或强制占位符，
-允许模型自由计算、比较、提出假设和预测；要求模型区分实际观察与估算、建议。
-明细表、图表和文件继续直接绑定原始查询数据；不会重新查询数据库，也不会用固定模板替代分析。
-分析先回答用户问题，再按实际数据选择有意义的比较和发现。单值查询可简答，多日或多维
-分析可用标题、重点和列表展开，不统一压缩为一两句，也不机械覆盖均值、极值或周末。
-插件保留模型撰写的有效层级，并按分析、图表、明细、口径组织卡片；重复明细和口径由
-工具统一处理。只有数据中实际存在的维度才能用于拆分，业务原因和趋势贡献须有相应证据。
+结果代理在独立子进程中运行，查库与加工共享宿主配置的绝对截止时间，并保留投递余量。
+内网模型使用通用命令和现成库自行计算、组织正文及生成图表/文件；没有固定产物函数、
+两次产物 schema 纠正规则或双模型专用展示模板。请求重试受配置与同一截止约束。
+只有实际遇到上下文溢出时，才对本次完整结果做带来源校验的分块分析，再启动一次新的
+通用加工任务；不会重新查库、静默截断或切回旧 functions 链路。
 首轮结果代理失败会写入绑定身份的非敏感审计状态，并记录安全的
 `stage`、`action`、`error_code` 与 `query_id`，避免把配置、模型请求和结果校验故障
-混成同一个不可定位错误。仅当请求输出为 `analysis`、结果不超过 20 行 × 20 列、
-每个单元格都是有界标量，且失败属于模型未配置、超时或 5xx 时，插件才会通过既有
-可信飞书回复通道确定性展示原始查询表格；不做口径推断。模型 endpoint/重定向、
-上下文完整性、进程隔离、附件产物等安全边界失败仍然 fail closed。
+混成同一个不可定位错误。加工失败只交付明确的失败状态及可确认的查询口径，
+不把部分源行或未完成产物冒充业务分析，也不让外层模型接触受保护正文。
   - Optional internal endpoint credential. Keep it only in the host-only file
     selected by `KSHER_AGENT_DATA_MCP_ENV_FILE`; the plugin rejects it in the
     process environment.
@@ -198,8 +192,8 @@ Environment contract:
     symlinked, non-regular, or permissions broader than `0600` fail closed for
     the selected app and never fall back to the default profile.
   - The test profile may override only the dedicated service socket and result
-    model endpoint, exact-host allowlist, model, API key, and endpoint test
-    exception. Socket, model endpoint, exact-host allowlist, and model are all
+    model endpoint, tokenizer, exact-host allowlist, model, API key, native CLI
+    runtime configuration, and endpoint test exception. Socket, model endpoint, exact-host allowlist, and model are all
     required; the socket cannot be `disabled`. A selected profile is a closed
     configuration group: omitted optional keys remain absent and never inherit
     their default-profile values. HMAC keys, caller/session identity, service
@@ -225,7 +219,8 @@ For interactive tools, the plugin forwards explicit SQL and Botmux Gateway
 trusted identity to the Data MCP service. SQL validation, permission checks,
 account mapping, query execution limits, and audit remain on the Data MCP side.
 Final artifact generation belongs to the internal result Agent, not Data MCP.
-No model-visible tool may return raw query rows.
+In dual mode, no model-visible tool may return raw query rows. Single mode
+returns the bounded validated result to the calling model for processing.
 
 The result context is not a model argument. Data MCP derives projection,
 time/filter/grouping, table, unit-status, and timezone-status fields from the
@@ -241,19 +236,25 @@ plugin should migrate from the process environment to that value.
 
 `continue_query_result_for_user` accepts only the user's follow-up text and
 requested output types. It reuses the caller-bound stored rows/schema/context
-without rerunning the query. The internal result Agent must call the matching
-analysis/Excel/PDF/chart/document tool; every artifact binds values to that same
-stored result. For analysis, the model owns the Markdown structure, narrative,
-observations, risks, opportunities, and recommendations. Exact source values of
-any scalar type are selected through generic row/column facts, while optional
-numeric aggregates are selected as claims and computed with arbitrary-precision
-decimal arithmetic by the host. Detail tables and generated artifacts always
-read from the same stored rows. This keeps model reasoning flexible without
-allowing it to rewrite returned accounts, permissions, dates, strings, or numbers.
-Document/chart/file tools still reject model-authored filenames and raw data.
+without rerunning the query. The internal model uses ordinary execution tools and available local libraries
+for analysis, data reshaping, charts and files. It chooses the presentation;
+there is no create_chart/create_excel product-function contract or fixed number
+of metrics. The same result can support different projections for a chart and a
+workbook. Exact values and nulls must remain intact. All processing and products
+stay inside the protected result boundary; the outer model gets safe receipts.
 The ClickHouse transport forces quoted Decimal and 64-bit integer JSON values,
 so exact strings survive the Python service, MCP IPC, and Agent boundaries. Per
-trusted turn id, only one follow-up call is accepted. Agent text and files are replied
+trusted turn id and requested output category, only one reservation is accepted.
+If any requested category is already reserved, the whole attempt is refused
+before processing. The compatible `rate_limited` code is accompanied by
+`reason=followup_output_already_reserved` and `task_accepted=false`; this describes
+the rejected attempt only, not the outcome of an earlier attempt. There is no
+promised timed cooldown. Check existing safe task status instead of automatically
+retrying, clearing locks, forging a turn, or changing output categories to bypass
+the guard. Declare only the genuinely requested new outputs; a later genuine
+human turn is independently bound by the host.
+
+Agent text and files are replied
 directly to the signed `turnId` message by the session-bound bot identity.
 Topic messages stay in the original topic; ordinary group and P2P messages
 remain flat replies in the same conversation. Before sending, the plugin uses
@@ -266,17 +267,19 @@ It fails closed rather than falling back to another bot profile. Normal MCP cont
 counts/status or a fixed error code; it never contains result text, filenames,
 paths, or file bytes.
 
-Direct replies remain in ordinary Lark chat history. A calling model with access
-to Botmux history/quoted-message tools can read that content in a later turn,
-even though the delivery tool response itself is redacted. Use direct delivery
-only with synthetic test data until the host provides result-message filtering
-or the protected result-page flow is restored.
+Dual delivery requires the existing protected host capability. The host consumes
+the private delivery envelope and returns only a safe receipt; protected message,
+artifact and history access remain subject to the host boundary. Do not treat a
+redacted MCP reply alone as proof that a deployment has those protections.
 
-Known host limitation: a busy shared topic can expose the most recently
-captured human identity to a tool call. Binding mismatches fail closed, so this
-can interrupt a response but cannot return rows to the calling model. Deploy
-the internal model without tools or general outbound network access, and do not
-write its prompts or responses to ordinary logs.
+Query identity always comes from the trusted human turn. Explicitly requested
+Lark resource operations use the independently host-bound resource identity
+(bot or user as configured), through the existing ordinary tools. Bot mode uses
+the current application identity; missing application permissions are reported,
+not replaced by personal OAuth. Models cannot select either identity. Resource
+authorization, signed ACKs and unknown-effect replay guards still apply. Keep
+model traffic on the configured private network and do not write protected
+prompts or responses to ordinary logs.
 
 ### Model-visible tool boundary
 
@@ -286,7 +289,7 @@ write its prompts or responses to ordinary logs.
 | `data_mcp_query_plan` | Planning guidance only; does not execute SQL | Fixed planning error |
 | `validate_sql_for_user` | Sanitized datasource, table/column names, normalized SQL, and plan id; never rows or sample values | Fixed validation code; database error details are removed |
 | `run_query_for_user` | Default single mode returns validated query rows; dual mode refuses raw execution | Query result in single mode; isolated-operation error in dual mode |
-| `deliver_query_result_for_user` | Fixed direct-delivery status, byte/attachment counts, and truncation flag; the internal result Agent receives rows/schema/context, calls requested artifact tools, and the result is replied to the signed original Feishu message | Fixed isolated-operation or direct-delivery error |
+| `deliver_query_result_for_user` | Fixed direct-delivery status, byte/attachment counts, and truncation flag; the internal result Agent receives rows/schema/context, uses ordinary tools, and the result is replied to the signed original Feishu message | Fixed isolated-operation or direct-delivery error |
 | `continue_query_result_for_user` | Fixed direct-delivery receipt; active-result handles are not arguments | Fixed deterministic state or direct-delivery error only |
 | `refresh_metadata_snapshot` | Refresh status; schedule-only and no SQL arguments | Policy/service status without query rows |
 | `search_metadata_snapshot` | Allowlisted dictionary fields only; example and sample values are removed | Fixed snapshot status code |
@@ -354,34 +357,25 @@ verified before describing the deployment as end-to-end isolated. See
 `../docs/dual-model-review-20261124.md`. Do not accept business-result readback
 through the orchestration model as evidence of isolation.
 
-### Result delivery (0.4.20)
+### Result delivery on this branch
 
-- Analysis, the source-bound detail table, and the native Vega-Lite chart share
-  one primary card. Charts are not SVG file attachments; Excel remains an XLSX
-  attachment in the same send operation. The host must support Vega-Lite cards.
-- The card orders detail, chart, unheaded concise analysis, then one lightly
-  labelled natural-language scope paragraph at the bottom. Duplicate headings and paragraphs are
-  removed. The default analysis is one or two complete sentences; detailed
-  analysis remains available when requested. Oversized cards omit complete
-  paragraphs instead of cutting a sentence or chart in half.
-- Follow-ups reserve requested output types separately for each trusted turn.
-  The same output is not retried automatically; a different missing output may
-  be delivered through the auxiliary lane after the primary reply. An ambiguous
-  transport result must be reconciled before retrying to avoid duplicate files.
-- Only confirmed complete delivery removes staged files immediately. Failed
-  private artifacts survive process shutdown and expire after fifteen minutes,
-  with a one-minute sweep interval. Queued/in-flight files are excluded from
-  the sweep. Retention is not a user-visible recovery handle.
-- Exact statistics and adjacent-change counts remain optional evidence for
-  analysis. The narrative can contain new calculations, estimates, scenarios
-  and recommendations without numeric censorship; model-authored analysis is
-  not represented as a deterministic calculation guarantee. Source rows in
-  tables, charts and files remain tool-owned. The model is instructed to label
-  hypotheses and forecasts and distinguish them from observed facts.
-- Python service 0.4.5 adds query-plan-bound semantics for CTE source filters,
-  time grain and aggregation methods. Both regular and fallback delivery use
-  the same natural-language scope formatter. Missing or complex scope details
-  are identified explicitly rather than copied from SELECT expressions.
+- The internal model chooses the user-facing Markdown structure, chart form,
+  computations and files using ordinary tools and available libraries. The
+  existing shared renderer and file transport are reused; there is no fixed
+  column order, mandatory sentence count or plugin-authored narrative rewrite.
+- Follow-ups reserve requested output types per trusted turn. An ambiguous
+  transport result is reconciled through its safe receipt before retrying.
+- Before handoff, preparation owns its output snapshots and removes them on
+  version, audit or persistence failure. After handoff, the existing delivery
+  custody and receipt rules apply. Confirmed delivery removes staged files;
+  failed private files remain for bounded expiry. Queued/in-flight files are
+  excluded from stale cleanup using their canonical paths.
+- Tool and transport success do not certify model-written calculations or
+  business explanations. Preserve values, nulls and confirmed scope, and
+  distinguish observations from estimates and unsupported causal claims.
+- Scope explanation continues to use the service's trusted query context.
+  Missing or complex semantics remain explicit unknowns rather than guessed
+  from SELECT expressions.
 
 This plugin expects a Data MCP HTTP service to be reachable from the host. If
 the service is absent, identity-bound tools return a structured
@@ -410,3 +404,76 @@ Unclaimed source files keep the existing 15-minute private stale-artifact TTL,
 covering the supported 600-second overall tool deadline. After that TTL an
 expired envelope cannot recover the original source. Once the host takes its
 durable snapshot, its artifacts and status are authoritative.
+
+### Native result execution on this branch
+
+The dual result worker has one execution path: an isolated native Codex task
+using the configured internal provider. The retired fixed artifact executor,
+catalog/view quota dispatcher and presentation-schema repair pipeline have been
+removed. An explicit legacy `DATA_MCP_RESULT_EXECUTOR=functions` fails closed;
+it cannot switch processing back to the retired implementation. Single-mode
+query tools retain their existing behavior.
+
+Configure the trusted host with `DATA_MCP_RESULT_CLI_BIN`,
+`DATA_MCP_RESULT_CLI_PYTHON`, public `DATA_MCP_RESULT_CLI_READONLY_ROOTS`, and the
+optional `DATA_MCP_RESULT_CLI_PREVIEW_COMMAND` argv for the existing renderer's
+non-sending preview. CLI inference uses Responses on the private provider;
+chunk fallback also needs Chat Completions and a same-origin tokenizer. The
+provider credential stays in the parent bridge, while the child receives a
+fresh task HOME, CODEX_HOME, temporary directory and task-only key.
+
+Only requested final attachments belong in outputs; intermediate data belongs
+in tmp. Snapshot and delivery validation remain deterministic security work,
+not a second business-analysis or chart implementation. Source completeness
+and host delivered status do not prove the model's narrative is correct.
+
+An actual context overflow permits one complete-source map pass followed by a
+fresh native task, under the original deadline. There is no fallback to the old
+function executor. This branch is not a blanket production-safety certification:
+macOS descendant-process reclamation remains an independently recorded host
+lifecycle boundary. Validate the isolated installation and actual host receipt
+before admitting business tests; formal single and unrelated bots are not part
+of this branch's installation scope.
+
+The dual-model layer owns only data/security isolation, context overflow handling
+and performance. Calculation, artifact generation and presentation belong to the
+agent using the same ordinary tools as single-model mode.
+
+The result layer prioritizes source-data fidelity, correct calculations/exports
+and end-to-end latency. It does not enforce particular narrative wording, add a
+separate review-model pass or implement business/chart templates. Performance
+claims need actual request/tool/delivery measurements; a smaller request alone
+is not proof of lower latency, and missing measurements remain unknown.
+
+For a substantial message, the model can generate task-root `reply.md` with its
+ordinary tools and preview it through the same `--content-file` path. The host
+snapshots this fixed file through its pre-opened directory handle and uses its
+UTF-8 Markdown directly as the message body, instead of asking the model to
+retranscribe chart/table data. It is not uploaded as an attachment. Without that
+file, ordinary direct model text still works. The existing Markdown/size guards,
+attachment limits, absolute deadline and failed-snapshot rollback remain in
+force; `outputs/` still selects only final attachments.
+
+### Regression migration on the clean branch
+
+`bun run test` covers query context/completeness, complete-source chunk coverage
+and citation checks, exact lossless transport, anonymous input lifecycle,
+preparation/snapshot/parent cleanup, current identity and single/dual routing,
+receipts, artifact custody, failed/restarted/expired deliveries, concurrent
+replacement and signed-profile file isolation. These tests use synthetic data
+and fake model/CLI or transport components; placeholder files in transport tests
+are not workbook/PDF content validation.
+
+The former fixed artifact-function, claim/calculation renderer, presentation
+schema and per-tool row-budget tests were removed together with that executor.
+Their source IPC/precision, privacy and state checks are retained in the native
+input/profile, chunk scaling and delivery suites. They do not certify arbitrary
+model-generated calculations or natural-language conclusions.
+
+`bun run test:native` additionally needs the existing local Codex binary and the
+configured public read-only Python/preview dependencies. It exercises actual
+ordinary tool commands against a fake inference service, including network/file
+negative cases and one context-overflow transition. It does not use a real
+provider or business query, and does not close the detached-descendant lifecycle
+limitation described above. Temporary probes and both test commands must run
+through the BotMux repository's `scripts/fenced-run.ts`.

@@ -1,3 +1,4 @@
+import {installFakeNativeCli} from './test-native-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
@@ -5,6 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, w
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { RESULT_TOOL_TIMEOUT_MS } from '../src/result-agent/execution-budget.js';
 import { ResultStore } from '../src/mcp/result-store.js';
 import { canonicalContext } from './test-result-context-fixture.mjs';
 
@@ -60,7 +62,7 @@ process.on('message',message=> {
 });
 `);
 
-const columns = [{ name: 'value', type: 'UInt64' }];
+const columns = [{ name: 'value', display_name: '数值', type: 'UInt64' }];
 const result = {
   status: 'success', datasource: 'tchouse-c', row_count: 2,
   columns, rows: [{ value: 2 }, { value: 3 }], truncated: false,
@@ -73,11 +75,7 @@ const model = createServer((req, res) => {
   req.resume();
   req.once('end', () => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ choices: [{ message: {
-      content: null, tool_calls: [{ id: 'excel', type: 'function', function: {
-        name: 'create_excel', arguments: JSON.stringify({ sheets: [{ columns: ['value'] }] }),
-      } }],
-    } }] }));
+    res.end(JSON.stringify({count:100,max_model_len:262144}));
   });
 });
 await new Promise(resolve => model.listen(0, '127.0.0.1', resolve));
@@ -87,6 +85,8 @@ writeFileSync(hostEnvFile, [
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL=synthetic-model',
   `DATA_MCP_RESULT_BINDING_HMAC_KEY=${secret}`,
+  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${model.address().port}/tokenize`,
+  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root)}`,
 ].join('\n') + '\n', { mode: 0o600 });
 
 function start() {
@@ -187,7 +187,7 @@ try {
   server = start(); await server.list();
   assert.deepEqual(await server.status(), terminalReceipt, 'safe receipt must survive process restart');
   assert(existsSync(retained), 'restart must retain an unexpired failed artifact');
-  await server.advance(20 * 60_000);
+  await server.advance(RESULT_TOOL_TIMEOUT_MS + 10 * 60_000);
   assert(!existsSync(retained), 'periodic sweep must remove expired retained artifacts');
   rmSync(started); rmSync(release);
 
@@ -195,14 +195,14 @@ try {
   const inFlight = await sendingFile();
   // Mark the actual uploading file as old, then cross a sweep while the
   // transport is blocked. The file must remain usable until the send settles.
-  const old = (Date.now() - 30 * 60_000) / 1000;
+  const old = (Date.now() - RESULT_TOOL_TIMEOUT_MS - 10 * 60_000) / 1000;
   utimesSync(inFlight, old, old);
-  await server.advance(20 * 60_000);
+  await server.advance(RESULT_TOOL_TIMEOUT_MS + 10 * 60_000);
   assert(existsSync(inFlight), 'periodic sweep must skip an in-flight upload');
   writeFileSync(release, 'release');
   assert.match(JSON.stringify(await activeSend), /direct_reply_partial_delivery/);
   assert(existsSync(inFlight), 'settled failure must not delete the artifact immediately');
-  await server.advance(20 * 60_000);
+  await server.advance(RESULT_TOOL_TIMEOUT_MS + 10 * 60_000);
   assert(!existsSync(inFlight), 'settled failed upload must become eligible for expiry');
 
   const unitIdentity = { ...identity, sessionId: 'session_unit' };

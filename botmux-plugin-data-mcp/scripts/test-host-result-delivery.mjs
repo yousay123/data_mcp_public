@@ -20,6 +20,15 @@ try {
   assert.equal(result._meta.botmuxHostDelivery.readPolicy, 'receipt-only');
   assert.equal(result._meta.botmuxHostDelivery.files[0].path, realpathSync(file));
   assert.equal(result._meta.botmuxHostDelivery.markdown, delivery.markdown);
+  const handoff = files => prepareHostResultDelivery(caller, { ...delivery, files }, home)._meta.botmuxHostDelivery.files;
+  assert.deepEqual(handoff([{ path: file, filename: '预览 one.xlsx' }]), [{ path: realpathSync(file), name: '预览 one.xlsx' }]);
+  assert.deepEqual(handoff([{ path: file, name: 'explicit.xlsx', filename: 'legacy.xlsx' }]),
+    [{ path: realpathSync(file), name: 'explicit.xlsx' }]);
+  assert.deepEqual(handoff([{ path: file }]), [{ path: realpathSync(file) }]);
+  // Malformed explicit aliases must reach the host validator, not silently
+  // fall back to another filename and accidentally bind the wrong reference.
+  assert.equal(handoff([{ path: file, name: null, filename: 'legacy.xlsx' }])[0].name, null);
+  assert.equal(handoff([{ path: file, filename: 42 }])[0].name, 42);
   assert(!JSON.stringify(result.content).includes(delivery.markdown));
   assert(!JSON.stringify(result.content).includes(home));
   assert(existsSync(file), 'source belongs to host custody transfer, not early plugin cleanup');

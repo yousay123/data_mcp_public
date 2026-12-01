@@ -1,0 +1,12 @@
+{
+  "method": "POST",
+  "url": "/open-apis/drive/v1/permissions/bas_component/members/transfer_owner",
+  "params": {
+    "old_owner_perm": "edit",
+    "type": "bitable"
+  },
+  "body": {
+    "member_id": "ou_component_target",
+    "member_type": "openid"
+  }
+}

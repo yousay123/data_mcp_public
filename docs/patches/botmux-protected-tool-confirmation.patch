@@ -1,0 +1,320 @@
+diff --git a/src/daemon.ts b/src/daemon.ts
+index 377fbd85d..34bebd533 100644
+--- a/src/daemon.ts
++++ b/src/daemon.ts
+@@ -1189,6 +1189,7 @@ import {
+ import { runCompletionProposalContinuation } from './core/completion-proposal-continuation.js';
+ import { renderCompletionProposalCard } from './im/lark/completion-proposal-card.js';
+ import { askResponseBody, handleCliResolvedRequest, parseAskBody, registerAskForResponse, verifiedAskMention } from './core/ask-api.js';
++import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from './services/protected-tool-confirmation.js';
+ import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnswerNeedsRawInput, codexAsyncAskOriginEligible, codexAsyncAnswerSteerTarget, codexAsyncAnswerSteerable } from './services/codex-async-user-input.js';
+ import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
+ import { isHumanOpenId } from './im/lark/client.js';
+@@ -11087,6 +11088,35 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
+ // deliberately NOT in the untrusted aperture, so the sandbox itself cannot
+ // reach it. The destination and the principal come from daemon-owned state;
+ // the request contributes only the requested flags. See sandbox-send-route.ts.
++// Host-private helper only. No untrusted-origin aperture and no CLI-supplied
++// principal, destination, approval fact or OAuth credential fallback.
++ipcRoute('POST', '/api/protected-tool-confirmation', async (req, res) => {
++  if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
++  let body: ProtectedToolConfirmationRequest;
++  try { body = await readJsonBody<ProtectedToolConfirmationRequest>(req, 32 * 1024); }
++  catch { return jsonRes(res, 400, { ok: false, error: 'invalid_tool_confirmation' }); }
++  const ds = body?.caller?.sessionId ? findActiveBySessionId(body.caller.sessionId) : undefined;
++  const authority = captureProtectedToolAuthority({ session: ds, expectedAppId: selfDaemonLarkAppId ?? null,
++    getSession: () => findActiveBySessionId(body.caller.sessionId), responseAlive: () => !res.destroyed,
++    getPolicy: () => ds && getBot(ds.larkAppId).config });
++  if (!ds || !authority) {
++    return jsonRes(res, 403, { ok: false, error: 'current_actor_unverified' });
++  }
++  const { caller, isCurrent } = authority;
++  try {
++    const result = await confirmProtectedToolRequest(body, { caller, isCurrent,
++      ask: (questions, answererOpenId, timeoutMs) => registerAskForResponse({
++        larkAppId: caller.appId, sessionId: caller.sessionId, chatId: ds.chatId,
++        rootMessageId: ds.session.scope === 'chat' ? null : (ds.session.rootMessageId ?? null),
++        chatType: ds.chatType, originKind: 'explicit', questions, answererOpenId, timeoutMs,
++      }, res),
++    });
++    if (!res.destroyed) return jsonRes(res, 200, result);
++  } catch {
++    if (!res.destroyed) return jsonRes(res, 403, { ok: false, error: 'tool_confirmation_denied' });
++  }
++});
++
+ ipcRoute('POST', SANDBOX_SEND_ROUTE_AUTHORIZE_ROUTE, async (req, res) => {
+   if (!isTrustedHostIpcRequest(req)) return jsonRes(res, 403, { ok: false, error: 'trusted_host_required' });
+   let body: any;
+diff --git a/src/services/protected-tool-confirmation.ts b/src/services/protected-tool-confirmation.ts
+new file mode 100644
+index 000000000..7acad3a3b
+--- /dev/null
++++ b/src/services/protected-tool-confirmation.ts
+@@ -0,0 +1,81 @@
++import { createHash } from 'node:crypto';
++import type { AskQuestion, AskResult } from '../core/ask-types.js';
++import type { DaemonSession } from '../core/types.js';
++
++export interface ProtectedToolCaller {
++  appId: string; sessionId: string; openId: string; unionId: string; turnId: string;
++}
++export interface ProtectedToolConfirmationRequest {
++  action: 'check' | 'confirm'; resourceIdentity?: 'user' | 'bot'; caller: ProtectedToolCaller; deadlineMs: number;
++  operationId?: string; revision?: { version: number; generationId: string };
++  command?: string; method?: string; url?: string; body?: string; intentHash?: string;
++}
++const hash = (value: string) => createHash('sha256').update(value).digest('hex');
++const callerKeys = ['appId', 'sessionId', 'openId', 'unionId', 'turnId'] as const;
++
++export function captureProtectedToolAuthority(input: {
++  session: DaemonSession | undefined; expectedAppId: string | null;
++  getSession: () => DaemonSession | undefined; getPolicy: () => unknown; responseAlive: () => boolean;
++}): { caller: ProtectedToolCaller; isCurrent: () => boolean } | undefined {
++  const ds = input.session, origin = ds?.managedTurnOrigin, actor = origin?.trustedCaller;
++  if (!ds || ds.larkAppId !== input.expectedAppId || !origin?.turnId || origin.identityTurnId && origin.identityTurnId !== origin.turnId
++    || actor?.senderType !== 'user' || actor.source || actor.taskId || !actor.requestUserOpenId || !actor.requestUserUnionId
++    || actor.requestLarkAppId !== ds.larkAppId || origin.callerOpenId !== actor.requestUserOpenId
++    || ds.session.status !== 'active' || !ds.worker || ds.worker.killed || ds.worker.exitCode !== null
++    || !ds.worker.connected || ds.session.vcMeetingReceiver || ds.initConfig?.protectedResults !== true
++    || ds.initConfig.sandboxWithholdBotSecret !== true) return undefined;
++  const worker = ds.worker, generation = ds.workerGeneration, originSnapshot = JSON.stringify(origin);
++  const policy = JSON.stringify(input.getPolicy());
++  const caller = Object.freeze({ appId: ds.larkAppId, sessionId: ds.session.sessionId, openId: actor.requestUserOpenId,
++    unionId: actor.requestUserUnionId, turnId: origin.turnId });
++  return { caller, isCurrent: () => input.responseAlive() && input.getSession() === ds
++    && ds.session.status === 'active' && ds.worker === worker && !worker.killed && worker.exitCode === null
++    && worker.connected && ds.workerGeneration === generation && ds.managedTurnOrigin === origin
++    && JSON.stringify(ds.managedTurnOrigin) === originSnapshot && JSON.stringify(input.getPolicy()) === policy };
++}
++
++/** Host-derived actor and an in-process Ask result are the only authorities.
++ * Neither a tool/model's accepted flag nor an OAuth token grants this action. */
++export async function confirmProtectedToolRequest(request: ProtectedToolConfirmationRequest, context: {
++  caller: ProtectedToolCaller; isCurrent: () => boolean; now?: () => number;
++  ask: (questions: AskQuestion[], answererOpenId: string, timeoutMs: number) => Promise<AskResult>;
++}): Promise<{ ok: true; allowed: boolean; operationId?: string; intentHash?: string }> {
++  request = structuredClone(request);
++  const deny = (): never => { throw new Error('protected_tool_current_actor_unverified'); };
++  const now = context.now ?? Date.now;
++  const check = () => {
++    if (!request || !['check', 'confirm'].includes(request.action) || !request.caller
++      || callerKeys.some(key => typeof context.caller[key] !== 'string' || !context.caller[key]
++        || request.caller[key] !== context.caller[key]) || !context.isCurrent()
++      || !Number.isSafeInteger(request.deadlineMs) || request.deadlineMs <= now() || request.deadlineMs > now() + 300_000) deny();
++  };
++  check();
++  if (request.action === 'check') return { ok: true, allowed: true };
++  if (!/^resource-op-[a-f0-9-]{36}$/.test(request.operationId ?? '')
++    || !request.revision || !Number.isSafeInteger(request.revision.version) || request.revision.version < 1
++    || typeof request.revision.generationId !== 'string' || !/^[A-Za-z0-9_-]{1,200}$/.test(request.revision.generationId)
++    || typeof request.command !== 'string' || !/^[A-Za-z0-9_+/-]{1,200}$/.test(request.command)
++    || !['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method ?? '')
++    || typeof request.url !== 'string' || typeof request.body !== 'string'
++    || Buffer.byteLength(request.url) + Buffer.byteLength(request.body) > 8_000
++    || request.intentHash !== hash(JSON.stringify([request.command, request.method, request.url, hash(request.body)]))) {
++    throw new Error('protected_tool_confirmation_invalid');
++  }
++  if (request.resourceIdentity !== undefined && !['user', 'bot'].includes(request.resourceIdentity)) throw new Error('protected_tool_confirmation_invalid');
++  // Literal JSON preserves the complete approved action. Never truncate it or
++  // let untrusted content escape its code block and impersonate a host prompt.
++  const literal = JSON.stringify({ command: request.command, method: request.method, url: request.url,
++    body: request.body, resultRevision: request.revision,
++    identity: request.resourceIdentity ?? 'user', ...(request.resourceIdentity === 'bot' ? { newOwnerOpenId: context.caller.openId, retainedBotPermission: 'edit' } : {}) }, null, 2)
++    .replace(/`/g, '\\u0060').replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
++  const result = await context.ask([{
++    prompt: '旧外部操作仍未确认。是否批准下面这个独立的新资源操作，并仅在其真实创建 ACK 确认的新资源范围内继续本次任务？旧未决不会清除或重放。机器人创建时，本次新资源写入完成后仅转交当前确认人，机器人保留编辑权限。\n\n```json\n' + literal + '\n```',
++    multiSelect: false, allowCustom: false,
++    options: [{ key: 'allow', label: '批准本次新资源操作' }, { key: 'deny', label: '不批准' }],
++  }], context.caller.openId, Math.max(1, request.deadlineMs - now()));
++  check();
++  const allowed = result.kind === 'answered' && result.by === context.caller.openId
++    && result.answers.length === 1 && result.answers[0]?.length === 1 && result.answers[0][0] === 'allow'
++    && !result.comment && !result.customAnswers?.some(Boolean);
++  return { ok: true, allowed, operationId: request.operationId, intentHash: request.intentHash };
++}
+diff --git a/src/services/protected-tool-confirmation-client.ts b/src/services/protected-tool-confirmation-client.ts
+new file mode 100644
+index 000000000..0a452c622
+--- /dev/null
++++ b/src/services/protected-tool-confirmation-client.ts
+@@ -0,0 +1,26 @@
++import { fetchDaemonIpc } from '../core/daemon-ipc-auth.js';
++import { findOnlineDaemon } from '../utils/daemon-discovery.js';
++import type { ProtectedToolConfirmationRequest } from './protected-tool-confirmation.js';
++
++/** Loaded only by the versioned host-private helper, never by a model process.
++ * Uses the existing authenticated host IPC and existing Ask broker. No OAuth
++ * credential selection/storage or request routing fallback is introduced. */
++export async function requestProtectedToolConfirmation(request: ProtectedToolConfirmationRequest, signal?: AbortSignal): Promise<boolean> {
++  const daemon = findOnlineDaemon(request.caller.appId);
++  if (!daemon || signal?.aborted || !Number.isFinite(request.deadlineMs) || request.deadlineMs <= Date.now()) {
++    throw new Error('protected_tool_confirmation_unavailable');
++  }
++  const deadline = AbortSignal.timeout(Math.max(1, Math.min(300_000, request.deadlineMs - Date.now())));
++  let response: Response;
++  try {
++    response = await fetchDaemonIpc(daemon.ipcPort, '/api/protected-tool-confirmation', {
++      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(request),
++      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
++    });
++    if (!response.ok) throw new Error('unavailable');
++    const value = await response.json() as Record<string, unknown>;
++    if (value.ok !== true || typeof value.allowed !== 'boolean'
++      || request.action === 'confirm' && (value.operationId !== request.operationId || value.intentHash !== request.intentHash)) throw new Error('unavailable');
++    return value.allowed;
++  } catch { throw new Error('protected_tool_confirmation_unavailable'); }
++}
+diff --git a/test/protected-tool-confirmation.test.ts b/test/protected-tool-confirmation.test.ts
+new file mode 100644
+index 000000000..aab724199
+--- /dev/null
++++ b/test/protected-tool-confirmation.test.ts
+@@ -0,0 +1,93 @@
++import { describe, expect, it } from 'vitest';
++import { createHash } from 'node:crypto';
++import type { DaemonSession } from '../src/core/types.js';
++import { captureProtectedToolAuthority, confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from '../src/services/protected-tool-confirmation.js';
++
++const sha = (value: string) => createHash('sha256').update(value).digest('hex');
++function fixture() {
++  let current: DaemonSession;
++  const ds = { larkAppId: 'cli_component', workerGeneration: 1,
++    session: { sessionId: 'session-component', status: 'active' },
++    worker: { killed: false, exitCode: null, connected: true },
++    initConfig: { protectedResults: true, sandboxWithholdBotSecret: true },
++    managedTurnOrigin: { turnId: 'om_component', capability: 'component-only', callerOpenId: 'ou_component',
++      trustedCaller: { senderType: 'user', requestLarkAppId: 'cli_component', requestUserOpenId: 'ou_component', requestUserUnionId: 'on_component' } },
++  } as unknown as DaemonSession;
++  current = ds; const policy = { protectedResults: true };
++  const input = { session: ds, expectedAppId: 'cli_component', getSession: () => current, getPolicy: () => policy, responseAlive: () => true };
++  return { ds, input, policy, replace() { current = { ...ds }; }, capture: () => captureProtectedToolAuthority(input)! };
++}
++function request(caller: ProtectedToolConfirmationRequest['caller'], now: number): ProtectedToolConfirmationRequest {
++  const command = 'component/+create', method = 'POST', url = 'https://example.invalid/resources', body = '{"name":"component"}';
++  return { action: 'confirm', caller, deadlineMs: now + 20_000, operationId: 'resource-op-11111111-1111-4111-8111-111111111111',
++    revision: { version: 1, generationId: 'component-generation' }, command, method, url, body,
++    intentHash: sha(JSON.stringify([command, method, url, sha(body)])) };
++}
++describe('host-private concrete tool confirmation', () => {
++  it('locks the answer to the actual actor and exact intent with no default consent', async () => {
++    const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
++    const input = request(authority.caller, now);
++    const result = await confirmProtectedToolRequest(input, { ...authority, now: () => now,
++      ask: async (questions, person) => {
++        expect(person).toBe(authority.caller.openId); expect(questions).toHaveLength(1);
++        expect(questions[0].allowCustom).toBe(false); expect(questions[0].defaultSelectedKeys).toBeUndefined();
++        expect(questions[0].options.map(option => option.key)).toEqual(['allow', 'deny']);
++        return { kind: 'answered', by: person, answers: [['allow']], timedOut: false, comment: null };
++      },
++    });
++    expect(result).toEqual({ ok: true, allowed: true, operationId: input.operationId, intentHash: input.intentHash });
++  });
++  it('shows bot ownership transfer bound to the same confirmed person', async () => {
++    const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
++    const input = { ...request(authority.caller, now), resourceIdentity: 'bot' as const };
++    await confirmProtectedToolRequest(input, { ...authority, now: () => now, ask: async (questions, by) => {
++      expect(by).toBe(authority.caller.openId);
++      expect(questions[0].prompt).toContain(JSON.stringify(authority.caller.openId));
++      expect(questions[0].prompt).toContain('"identity": "bot"');
++      expect(questions[0].prompt).toContain('"retainedBotPermission": "edit"');
++      return { kind: 'answered', by, answers: [['allow']], timedOut: false, comment: null };
++    } });
++  });
++  it('does not turn a wrong person, text reply, timeout or denied choice into consent', async () => {
++    const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
++    for (const answer of [
++      { kind: 'answered' as const, by: 'ou_foreign', answers: [['allow']], timedOut: false as const, comment: null },
++      { kind: 'answered' as const, by: authority.caller.openId, answers: [['allow']], timedOut: false as const, comment: 'allow' },
++      { kind: 'answered' as const, by: authority.caller.openId, answers: [['deny']], timedOut: false as const, comment: null },
++      { kind: 'timedOut' as const, by: null, selected: null, timedOut: true as const, comment: null },
++    ]) expect((await confirmProtectedToolRequest(request(authority.caller, now), { ...authority, now: () => now, ask: async () => answer })).allowed).toBe(false);
++  });
++  it('rejects actor changes, config intervention, worker recovery and in-place origin changes while waiting', async () => {
++    for (const mutate of [
++      (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.turnId = 'om_other'; },
++      (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.trustedCaller!.requestUserUnionId = 'on_foreign'; },
++      (f: ReturnType<typeof fixture>) => { f.ds.workerGeneration!++; },
++      (f: ReturnType<typeof fixture>) => { f.policy.protectedResults = false; },
++      (f: ReturnType<typeof fixture>) => f.replace(),
++    ]) {
++      const f = fixture(), authority = f.capture(), now = 1_900_000_000_000;
++      await expect(confirmProtectedToolRequest(request(authority.caller, now), { ...authority, now: () => now,
++        ask: async () => { mutate(f); return { kind: 'answered', by: authority.caller.openId, answers: [['allow']], timedOut: false, comment: null }; },
++      })).rejects.toThrow('current_actor_unverified');
++    }
++  });
++  it('does not admit bot/schedule/owner fallback or an unavailable protected profile', () => {
++    for (const mutate of [
++      (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.trustedCaller!.senderType = 'bot'; },
++      (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.trustedCaller!.source = 'schedule'; },
++      (f: ReturnType<typeof fixture>) => { f.ds.managedTurnOrigin!.callerOpenId = 'ou_other'; },
++      (f: ReturnType<typeof fixture>) => { f.ds.initConfig!.sandboxWithholdBotSecret = false; },
++      (f: ReturnType<typeof fixture>) => { f.ds.worker!.kill = () => true; f.ds.worker!.killed = true; },
++    ]) { const f = fixture(); mutate(f); expect(f.capture()).toBeUndefined(); }
++  });
++  it('checks intent integrity and the absolute deadline before any confirmation', async () => {
++    const f = fixture(), authority = f.capture(); let now = 1_900_000_000_000, calls = 0;
++    const input = request(authority.caller, now); input.body = '{}';
++    await expect(confirmProtectedToolRequest(input, { ...authority, now: () => now, ask: async () => { calls++; throw new Error('unreachable'); } })).rejects.toThrow('confirmation_invalid');
++    expect(calls).toBe(0);
++    const timed = request(authority.caller, now);
++    await expect(confirmProtectedToolRequest(timed, { ...authority, now: () => now, ask: async () => {
++      now += 30_000; return { kind: 'answered', by: authority.caller.openId, answers: [['allow']], timedOut: false, comment: null };
++    } })).rejects.toThrow('current_actor_unverified');
++  });
++});
+diff --git a/test/protected-tool-confirmation-client.test.ts b/test/protected-tool-confirmation-client.test.ts
+new file mode 100644
+index 000000000..5138beeb1
+--- /dev/null
++++ b/test/protected-tool-confirmation-client.test.ts
+@@ -0,0 +1,48 @@
++import { createHash } from 'node:crypto';
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++import { confirmProtectedToolRequest, type ProtectedToolConfirmationRequest } from '../src/services/protected-tool-confirmation.js';
++const ipc = vi.hoisted(() => ({ discover: vi.fn(), fetch: vi.fn() }));
++vi.mock('../src/utils/daemon-discovery.js', () => ({ findOnlineDaemon: ipc.discover }));
++vi.mock('../src/core/daemon-ipc-auth.js', () => ({ fetchDaemonIpc: ipc.fetch }));
++import { requestProtectedToolConfirmation } from '../src/services/protected-tool-confirmation-client.js';
++const hash = (text: string) => createHash('sha256').update(text).digest('hex');
++function request(): ProtectedToolConfirmationRequest {
++  const command = 'component/+create', method = 'POST', url = 'https://example.invalid/resources', body = '{}';
++  return { action: 'confirm', caller: { appId: 'cli_component', sessionId: 'component', openId: 'ou_component', unionId: 'on_component', turnId: 'om_component' },
++    deadlineMs: Date.now() + 10000, operationId: 'resource-op-11111111-1111-4111-8111-111111111111',
++    revision: { version: 1, generationId: 'component' }, command, method, url, body,
++    intentHash: hash(JSON.stringify([command, method, url, hash(body)])) };
++}
++beforeEach(() => { ipc.discover.mockReset().mockReturnValue({ ipcPort: 12345 }); ipc.fetch.mockReset(); });
++describe('private confirmation client and host service handoff', () => {
++  it('routes to the exact app and uses the true service result and approved actor', async () => {
++    const input = request();
++    ipc.fetch.mockImplementation(async (port, path, init) => {
++      expect(port).toBe(12345); expect(path).toBe('/api/protected-tool-confirmation');
++      const posted = JSON.parse(init.body);
++      const response = await confirmProtectedToolRequest(posted, { caller: input.caller, isCurrent: () => true,
++        ask: async (_questions, by) => ({ kind: 'answered', by, answers: [['allow']], timedOut: false, comment: null }) });
++      return Response.json(response);
++    });
++    expect(await requestProtectedToolConfirmation(input)).toBe(true);
++    expect(ipc.discover).toHaveBeenCalledWith(input.caller.appId);
++    expect(ipc.fetch).toHaveBeenCalledTimes(1);
++  });
++  it('rejects mismatched operation ACK, malformed response and transport failure without fallback', async () => {
++    for (const response of [{ ok: true, allowed: true, operationId: 'foreign', intentHash: 'foreign' }, { ok: true, allowed: 'true' }]) {
++      ipc.fetch.mockResolvedValueOnce(Response.json(response));
++      await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('confirmation_unavailable');
++    }
++    ipc.fetch.mockRejectedValueOnce(new Error('private detail must not escape'));
++    await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('protected_tool_confirmation_unavailable');
++    expect(ipc.fetch).toHaveBeenCalledTimes(3);
++  });
++  it('does not dispatch a cancelled, expired or unavailable actor request', async () => {
++    const abort = new AbortController(); abort.abort();
++    await expect(requestProtectedToolConfirmation(request(), abort.signal)).rejects.toThrow('confirmation_unavailable');
++    await expect(requestProtectedToolConfirmation({ ...request(), deadlineMs: Date.now() - 1 })).rejects.toThrow('confirmation_unavailable');
++    ipc.discover.mockReturnValue(undefined);
++    await expect(requestProtectedToolConfirmation(request())).rejects.toThrow('confirmation_unavailable');
++    expect(ipc.fetch).not.toHaveBeenCalled();
++  });
++});

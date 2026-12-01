@@ -24,11 +24,58 @@ per-turn identity.
    must generate a fresh random ID per command, override any plugin descriptor
    value after environment merging, reuse it only for that command's
    validate-to-run flow, and never reuse it across commands.
-6. Resolve data identity in this order:
-   - `open_id` / `union_id`
-   - enterprise email
-   - account mapping table
-   - user's own data account
+6. The query caller identity comes only from the current Gateway-injected
+   trusted identity. Do not resolve or replace it through email, a nickname,
+   an account-mapping query, an old turn or another user's account. The Data MCP
+   service resolves the caller's connection credentials internally; the query
+   Agent neither retrieves them nor performs account mapping itself.
+
+## Confirm the question and plan the smallest sufficient result
+
+Apply this before execution in both single-model and dual-model workflows,
+including when the user already names a table. The orchestration model owns
+intent clarification and query planning; the result-processing model works on
+the query result under the same confirmed business scope.
+
+1. Resolve missing business definitions, objects, time range/timezone, comparison
+   criteria, statistical grain and requested outputs before writing the final
+   query. Briefly explain the proposed analysis and obtain the user's confirmation
+   before execution. Reuse an already confirmed plan for a clear continuation;
+   ask again only for missing information or a material scope change. Do not
+   silently expand a short question into a wider investigation.
+2. Verify candidate tables, fields, partitions, keys and meanings using the
+   applicable metadata workflow below. Choose sources that can answer the
+   confirmed question. Additional history, approval or detail sources require an
+   identified evidence gap; do not routinely include every related table.
+   Distinguish business event/update/effective time from ETL or snapshot time.
+   A timestamp or a different value proves only what its verified semantics allow.
+3. Set the output grain first, retaining identifiers, currency/unit and other
+   dimensions needed to keep comparisons valid. Check join cardinality and
+   duplicates before aggregating. Project only fields needed for the answer and
+   its evidence; perform suitable filtering, grouping and exact aggregation in
+   the database. Do not fetch all detail and ask a model to repeat deterministic
+   database computation. Preserve necessary detail when the question needs it.
+4. Assess expected result size from the chosen grain and projection, including
+   wide strings and nested/JSON evidence. Prefer a compact result that still
+   covers the complete confirmed scope. Do not force a fixed table/row count,
+   hide many unrelated records in a large JSON/tuple cell, or use LIMIT/sampling
+   to make an incomplete result look complete. Apply required SQL limits as
+   explicit safety bounds, with count/coverage and truncation checks; a preview
+   is not a full-scope conclusion. Extra previews or count queries are not
+   mandatory when the required scope and grain are already clear.
+5. Keep returned business values, decimal precision, null/missing semantics and
+   coverage checks intact. Internal quality/control fields may support validation
+   without becoming user-requested measures, workbook columns or model findings.
+   Do not read protected rows back into the orchestration context to plan a
+   follow-up. Use only permitted safe status metadata and caller-bound tools.
+6. Only after eliminating unnecessary input, use context budgeting, bounded
+   evidence access or chunk analysis when the complete required result remains
+   large. They are safeguards for necessary data, not substitutes for a clear
+   question and an appropriate query. Unavailable history or ambiguous semantics
+   must be reported; a larger model window cannot supply missing evidence.
+
+This is a general planning workflow. Examples do not establish a fixed number
+of tables, rows, columns, a business template, or a different single/dual rule.
 
 ## Default Data Workflow
 
@@ -57,6 +104,22 @@ When the user describes a metric, topic, or business object instead of a table:
 3. Ask for clarification when the business scope, date range, region, or metric
    definition is ambiguous.
 4. Generate SQL only after the table and口径 are clear.
+   Keep the evidence relevant and structured: project the product/category,
+   currency/unit, value and effective time needed to answer the question.
+   For a required-complete multi-object result, include a full output-count
+   column in every row and pass result_requirements to deliver: set
+   expected_row_count_column to that column. When the result has summary rows,
+   also set required_summary (type_column/type_value/key_column/keys) from the
+   approved SQL and the complete user-provided object list. Do not derive this
+   contract by reading result data. The result process verifies equal row counts,
+   exact unique summary coverage and rejects truncation before model analysis.
+   A contract verifies returned structure, not the business meaning of fields.
+   Never remove or weaken a failed contract to force delivery; follow-ups inherit
+   the initial contract and do not query again. This is not automatic splitting.
+   Avoid packing hundreds of unrelated records into positional groupArray
+   tuples per object just to make the outer result have fewer rows. Prefer
+   explicit fields and meaningful aliases, and disclose any limit or preview.
+   Do not silently discard detail required for the user's comparison.
 5. Call `validate_sql_for_user` first.
 6. Execute only read-only queries after validation succeeds. Follow the tools
    actually registered for this Bot:
@@ -66,7 +129,10 @@ When the user describes a metric, topic, or business object instead of a table:
      receipt. After `delivered=true`, do not send a second result, summary,
      table or attachment. Do not read the result with history, quoted, raw IM
      APIs, cached files or other tools: this would put business data back in
-     the orchestration context. A successful receipt completes the delivery.
+     the orchestration context. A successful receipt confirms transport, not successful model analysis.
+     Also inspect get_query_delivery_status_for_user: analysis.status is
+     completed, degraded, or unknown. Degraded/unknown is not permission
+     to resend or requery. Report safe failure metadata without reading rows.
      In protected mode, `host_status_required` means custody transfer, not
      successful delivery: query `botmux_result_delivery_status` using its plugin
      ID and delivery ID. Pending/unknown is not permission to resend;
@@ -97,73 +163,52 @@ When the user names a table directly:
    a DLC query failure.
 4. Check partitions and row scale before large reads.
 5. Apply explicit date, region, and business filters.
-6. Prefer small previews before exports.
+6. Use a bounded preview only when it resolves a necessary ambiguity or the
+   user requests one; it does not replace a complete export. Do not add a
+   preview query merely because an export was requested.
 
 ## Result artifacts
 
-1. Data MCP validates and executes the query once. It derives and query-plan-binds
-   canonical projection/time/filter/grouping/unit-status/timezone-status context
-   from validated SQL and the returned schema, then supplies it with rows to the internal
-   result Agent; it never generates a final Excel, PDF, chart, or document.
-   Decimal and 64-bit integer values must stay as exact strings across the
-   ClickHouse JSON, Python HTTP, MCP, and isolated-Agent boundaries.
-2. In dual-model mode, pass every requested output in `requested_outputs`. Never
-   supply result context as a tool argument. The isolated internal result Agent
-   must call `create_analysis`, `create_excel`, `create_pdf`, `create_chart`, or
-   `create_document` itself. A requested output with no matching tool call
-   fails closed.
-   Pass the user's analysis task and confirmed scope faithfully in `question`.
-   Preserve the user's purpose, requested depth, comparison periods and output
-   requirements. Do not replace an open analysis request with a self-selected
-   checklist of totals, averages or extremes, or add an "only report" restriction
-   that the user did not request. A request for a brief answer limits length,
-   not the analysis goal. For follow-ups, preserve the user's follow-up intent
-   and use the caller-bound result without querying again.
-   Preserve requested presentation as well: put the answer/conclusion first,
-   then evidence and findings with meaningful headings, short paragraphs,
-   bold key points and lists as appropriate. Choose comparisons from the
-   question and available dimensions, not a mandatory statistics checklist.
-   Do not impose "brief explanation only" when the user did not request it.
-   Simple single-value questions may stay short; multi-period/multi-dimension
-   questions may need several findings. Do not invent dimensions, causal
-   explanations, chart features or workbook sheets to imitate an example.
-3. If a result exceeds an artifact-tool limit, ask the user to narrow the query.
-4. Results are replied to the original trusted Feishu conversation. In a group
-   or topic, all members of that conversation can see the result and it remains
-   in chat history. A later model turn can read it through Botmux history or
-   quoted-message tools, so direct delivery is limited to synthetic test data
-   until host-side filtering or the protected result-page flow is restored.
-5. All artifacts from one request must bind values to the same protected rows
-   and schema. The result Agent writes the analysis narrative freely for the
-   user's question; it is not restricted to a fixed statistics template. It may
-   use the available exact aggregates and arithmetic, including changes and
-   ratios, when relevant to the requested analysis. Observed facts, estimates
-   and hypotheses must be distinguished; missing evidence for business causes
-   must be stated rather than invented. The Agent selects columns, chart type
-   and supported layout options, while tools bind table/chart/file data to the
-   protected rows and schema. Source-bound numeric claims use arbitrary-precision
-   decimal computation. Free narrative does not permit rewriting source values
-   or supplying unsupported artifact fields.
-6. When the user asks for one or more files, use `requested_outputs` in
-   dual-model mode. In single-model mode, use the calling model's own artifact
-   skill/tool after `run_query_for_user`.
-7. When the user does not ask for a file, request only `analysis` and do not
-   invoke artifact tools.
-8. The plugin must validate that the staged file is a regular non-symlink below
-   its own outbound directory, then delegate upload/routing to the exact bound
-   Botmux session. Direct delivery is not deduplicated across repeated tool
-   calls, so do not retry after an ambiguous receipt.
-9. Treat `expires_at` as best-effort local retention metadata. Data MCP cleans
-   expired export directories before later exports, but the plugin still deletes
-   the staged local file after each delivery attempt.
-10. DLC failures use the controlled `wedata-tencent-workflow` troubleshooting
-    path. Validation returns bounded safe issue codes and suggested actions.
-    Execution failures are classified from the trusted DLC task state and safe
-    error evidence, then delivered as a deterministic failure card containing
-    the stage, safe error code, retryability, plan/query identifiers, matching
-    WeData case id when available, and the next diagnostic action. Never ask the
-    user to paste raw DLC responses or credentials, never expose the upstream
-    response body, and never retry an ambiguously completed plan.
+1. Single-model mode returns the validated query result to the calling model.
+   Dual-model mode gives the same returned rows and trusted query context to
+   the internal model, which uses ordinary execution tools and local libraries
+   to analyze, reshape, chart and export as the user requested. Do not prescribe
+   an artifact-function sequence, fixed series count, business template or
+   mandatory statistics checklist.
+2. Pass the user's confirmed scope, purpose and requested outputs faithfully in
+   `question` and `requested_outputs`. `analysis_detail` is only a preference for
+   response depth. It does not change source rows, reasoning configuration,
+   permissions or execution budgets. Chinese requests should use meaningful
+   Chinese presentation labels while preserving source field identities.
+3. All processing uses the same caller-bound returned result. Preserve decimal
+   strings, large integers, nulls, grouping dimensions and completeness. Missing
+   evidence remains missing; distinguish observations from hypotheses and do not
+   invent business causes. Put only requested final attachments in the output
+   directory; scripts, preview reports and intermediate data are not attachments.
+4. Reuse the normal Markdown/chart renderer and file delivery. The internal model
+   can invoke the existing non-sending preview and revise its representation.
+   A successful preview does not prove actual delivery or natural-language
+   accuracy. Do not silently omit indicators, truncate records or split a
+   requested combined chart to work around a limitation.
+5. If the internal context actually overflows, the host may run the bounded
+   complete-source map stage once before starting a fresh internal task with
+   validated evidence. Keep the original absolute deadline. Every chunk must
+   finish before final products; partial chunks are not a complete answer.
+6. The outer model receives only safe status and receipts in dual mode. It must
+   not read result text, exported files or the protected cache. Missing host
+   protection fails closed. Results stay in the original trusted conversation;
+   its members can see the delivered contents.
+7. Follow-ups reuse the current caller-bound result through
+   `continue_query_result_for_user`, without another query. Failure or unknown
+   delivery requires a safe status check, not a replay. Retention metadata is
+   not a guarantee of immediate deletion after every crash.
+8. The trusted plugin snapshots only bounded regular, single-link, non-symlink
+   files from the task output directory, then delegates upload and routing to
+   the bound host session. Permissions, authority, result generation and
+   replay checks remain independent of model-generated content.
+9. DLC failures retain the controlled troubleshooting path and safe diagnostic
+   codes; never request raw credentials or upstream result bodies, and never
+   retry an ambiguously completed plan.
 
 ## Safety Rules
 
@@ -198,10 +243,34 @@ The plugin MCP server exposes:
   no-active-result status, treat the request as a new query. If the request is
   ambiguous, ask the user once and default to the new-query workflow.
 - `get_query_delivery_status_for_user`: no arguments; inspect only the current
-  caller/app/session/result-version bound delivery status, IDs and counts.
+  caller/app/session/result-version bound delivery status, IDs, counts and
+  allowlisted analysis outcome (completed/degraded/unknown and safe error category).
+  result_agent_result_incomplete or result_agent_context_budget_exceeded means
+  analysis was blocked; delivered only confirms the explanatory message reached
+  the user. Do not retry the SQL or read raw results to work around the gate.
   It does not query SQL or return the result body. Use this instead of
   history/quoted/raw API readback. Pending/unknown/unavailable is not evidence
   that nothing was sent and must not trigger an automatic resend or requery.
+- `inspect_registered_resources_for_user`: explicit read-only resource diagnosis
+  only, no arguments. Requires the current Gateway-verified human and private
+  bot channel; inspects only signed resource checkpoints for the active result
+  owner/revision. Performs exact Base/table GETs inside the private executor and
+  returns binding, existence, bounded structure counts and fixed error codes.
+  It does not read records, run SQL/models, write resources, export credentials
+  or settle any pending/unknown operation. The CLI success envelope does not
+  retain HTTP status; null is unknown, not inferred HTTP 200. An outer
+  `lark-cli whoami` credential-export refusal must not be bypassed; the trusted
+  probe plus this private execution receipt supply the allowed binding evidence.
+
+The internal agent reuses the ordinary Lark CLI/API for resource operations;
+there is no separate Base creation/population workflow. The host binds the
+resource identity and signed destination evidence to the current human and
+result revision. A later turn may reuse a verified destination without creating
+it again. The transport still requires current authorization, excludes concurrent
+or uncertain overlapping requests and refuses replay/deletion. Historical
+unknown outcomes remain unknown; an existing Base is not proof of completed
+record writes or owner transfer. Resource checks and private diagnostic context
+do not themselves authorize a write.
 
 `deliver_query_result_for_user` and `continue_query_result_for_user` are not
 registered at all in single-model mode. Tool availability, not model-authored
@@ -230,6 +299,23 @@ and test these ingress paths before claiming that business data cannot enter
 the orchestration model. Do not use business-card readback as acceptance
 evidence; inspect bodies and files only inside the approved trusted boundary.
 
+
+### Large result analysis in dual-model mode
+
+In dual-model mode, the host-owned result worker can use bounded chunk analysis when a complete request exceeds the configured same-origin tokenizer budget. Do not manually split database queries, add arbitrary sampling, or expose rows to the orchestration model to work around context limits. Small results use the ordinary internal-model tools without a separate product protocol. All chunks must complete before final analysis/artifacts; tables, charts, and Excel remain bound to the original complete returned result. Chunk summaries select relevant evidence and are not a verbatim copy of all records. A completed delivery is distinct from a completed analysis; inspect safe analysis status as well as authoritative host delivery status. Limits, retries and timeouts remain bounded. Do not claim durable chunk checkpointing or unlimited capacity.
+
+
+Model generation policy follows the host/service configuration. Unset temperature/thinking parameters are omitted, rather than forcing temperature zero or disabling thinking. Output budgets and chunk input sizes adapt to the actual service window; there is no default 16-chunk cap. Total deadlines, bounded retries, resource limits, source checks and protected delivery remain enforced. A planning failure is a blocked analysis, not evidence that tokenizer configuration is absent. Never work around a block by reading results or repeating a business query.
+
+
+In dual-model mode, raw result data stays in the protected native task. The internal model uses ordinary tools and files to perform the requested analysis. If a request actually exceeds the model context window, the worker may run one complete-coverage map stage and start a fresh native synthesis task with validated evidence and access to the same original result, under the original absolute deadline. The map wire codec checks exact JSON reconstruction; it does not sample the source. There is no pending-artifact-plan compaction or alternate fixed artifact executor. Safe compression/coverage metadata contains only fixed modes and counts; do not read protected results to diagnose it. A successful delivery or transfer does not prove analysis success. If a source unit or final synthesis still cannot fit the remaining budget, report a blocked analysis without silent sampling or an unlimited-context claim.
+
+
+For full-range analytical requests, do not add an outer LIMIT solely to guard result size. Follow the actual confirmed scope and retain completeness requirements. Explicit Top-N/preview requests and LIMIT clauses that define a subquery's computation preserve their business meaning; disclose them as limited scope. Do not mechanically strip LIMIT from arbitrary SQL or claim a preview is a complete dataset. Host row-limit policies may be database-owned for CK and/or DLC; the orchestration model cannot change these settings.
+
+
+Large results may be compressed before the protected worker IPC boundary and stored in compressed form. The worker restores exact original JSON before analysis/artifacts. Internal transfer files and cache remain host-only; never read them for diagnosis. Safe status analysis.storage distinguishes persisted results available for follow-up from metadata-only delivery records after a storage failure. can_continue=false means no result-backed follow-up is possible; do not retry consumed plans or repeat a query automatically. Delivered does not imply analysis completed or cache was saved. Transfer/storage diagnostics may contain only fixed codes, modes and numeric byte counts, never payloads or file paths.
+
 ## Host-controlled model-mode switch
 
-The default is single-model mode. The administrator selects `DATA_MCP_MODEL_MODE=single|dual` in the MCP process environment; `dual` is an explicit test opt-in. Use registered tools as the authority, never infer the mode from previous turns, endpoint configuration, or model-written arguments. In single mode, validated new query rows intentionally enter the calling model for analysis and artifact creation. Do not access earlier protected dual-model messages, files, or cached results after a switch. In dual mode, retain the existing protection and never automatically fall back to raw result access on errors. Reload the idle session/MCP runtime before claiming the new tool set is active.
+The default is single-model mode. The administrator selects `DATA_MCP_MODEL_MODE=single|dual` in the MCP process environment; `dual` is an explicit test opt-in. Use actual registered tools as the authority, never infer the mode from previous turns, endpoint configuration, or model-written arguments. In single mode, validated new query rows intentionally enter the calling model for analysis and artifact creation. Do not access earlier protected dual-model messages, files, or cached results after a switch. In dual mode, continue to enforce receipt-only delivery and never auto-fallback to raw result access on errors. Configuration changes require an idle session/MCP reload before claiming the new tool set is active.

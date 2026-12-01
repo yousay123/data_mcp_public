@@ -1,14 +1,25 @@
+import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
+import { resultExternalToolPolicy } from './external-tool-policy.js';
+import {storageFailureCode} from './storage-outcome.js';
+import {followupProcessingFailure} from './followup-processing-failure.js';
+import {inspectRegisteredResources} from './registered-resource-inspection.js';
+import { safeNativeTiming } from '../result-agent/native-timing.js';
+import { requestServiceJson } from './service-transport.js';
+import { analysisOutcomeFor } from './analysis-outcome.js';
+import { RESULT_PREPARATION_BUDGET_MS, RESULT_TOOL_TIMEOUT_MS } from '../result-agent/execution-budget.js';
+import { safePlanningAudit, safeCompressionOutcome } from './planning-audit.js';
+import { safeCompletenessFailure, normalizeResultRequirements, resultRequirementsSchema } from '../result-agent/result-requirements.js';
 import { useProtectedHostDelivery, prepareHostResultDelivery } from './host-result-delivery.js';
 import { renderQueryContext } from '../result-agent/query-context.js';
 import { createInterface } from 'node:readline';
-import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { ResultStore } from './result-store.js';
 import { runIsolatedResultAgent } from './result-agent-client.js';
+import { prepareModelCapacity } from '../result-agent/runtime.js';
+import { startResultPreparation } from './result-preparation.js';
 import { resolveSignedAppTestProfile, TEST_PROFILE_ALLOWED_KEYS } from './signed-app-profile.js';
 import { deliverDirectLarkReply, DirectReplyError } from './direct-lark-reply.js';
 
@@ -23,8 +34,8 @@ const SENSITIVE_PROCESS_ENV_KEYS = [
   'TCHOUSE_D_PASSWORD',
 ];
 const OUTBOUND_ARTIFACT_PREFIXES = ['data-mcp-', 'result-agent-'];
-const OUTBOUND_STALE_AFTER_MS = 15 * 60 * 1000;
-const DELIVERY_BUDGET_MS = 330_000;
+const OUTBOUND_STALE_AFTER_MS = RESULT_TOOL_TIMEOUT_MS + 5 * 60 * 1000;
+const DELIVERY_BUDGET_MS = RESULT_PREPARATION_BUDGET_MS;
 const DIRECT_DELIVERY_RESERVE_MS = 30_000;
 const stagedOutboundArtifacts = new Set();
 const directDeliveryQueues = new Map();
@@ -52,8 +63,11 @@ function removeStagedOutboundArtifacts() {
 function cleanupStaleOutboundArtifacts(now = Date.now()) {
   const pluginHome = process.env.BOTMUX_PLUGIN_HOME;
   if (!pluginHome) return;
-  const outbound = resolve(pluginHome, 'outbound');
-  if (!existsSync(outbound)) return;
+  const configured=resolve(pluginHome,'outbound');
+  if(!existsSync(configured))return;
+  const directory=lstatSync(configured);
+  if(!directory.isDirectory()||directory.isSymbolicLink())return;
+  const outbound=realpathSync(configured);
   for (const name of readdirSync(outbound)) {
     if (!OUTBOUND_ARTIFACT_PREFIXES.some(prefix => name.startsWith(prefix) || name.startsWith(`.${prefix}`))) continue;
     const path = join(outbound, name);
@@ -319,6 +333,7 @@ function resultStoreFor(caller) {
       absoluteTtlMs: configValue('DATA_MCP_RESULT_ABSOLUTE_TTL_MS'),
       maxResultBytes: configValue('DATA_MCP_RESULT_MAX_BYTES'),
       maxTotalBytes: configValue('DATA_MCP_RESULT_MAX_TOTAL_BYTES'),
+      resourceAuditMaxBytes: configValue('DATA_MCP_RESOURCE_AUDIT_MAX_BYTES'),
       maxOwnerBytes: configValue('DATA_MCP_RESULT_MAX_OWNER_BYTES'),
     },
   });
@@ -479,6 +494,17 @@ function collapsedValidationDetail(caller) {
   };
 }
 
+// These service issue classes can contain raw parser/driver exceptions. Keep
+// actionable fixed guidance, while preserving controlled table/partition
+// diagnostics such as missing_partition_filter and unknown_table.
+const VALIDATION_EXCEPTION_GUIDANCE = {
+  permission_denied: {message:'当前用户未通过 SQL 只读权限预检',suggested_action:'核对当前身份对 SQL 涉及表和字段的 SELECT 权限'},
+  sql_error: {message:'SQL 未通过数据引擎校验',suggested_action:'按已确认的表字段、语法和聚合规则修正 SQL 后重新校验'},
+  parse_error: {message:'SQL 解析失败',suggested_action:'核对原 SQL 的语法和方言后重新校验'},
+  datasource_error: {message:'数据源无法完成只读预检',suggested_action:'稍后重试；持续失败请联系数据服务维护方'},
+  internal_error: {message:'SQL 预检发生内部错误',suggested_action:'联系数据服务维护方根据内部审计检查预检服务'},
+};
+
 function sanitizeValidationResult(body) {
   if (!body || body.status !== 'success') {
     const issues = Array.isArray(body?.issues)
@@ -487,14 +513,15 @@ function sanitizeValidationResult(body) {
         const code = typeof issue.code === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(issue.code)
           ? issue.code : null;
         if (!code) return [];
+        const guidance=Object.hasOwn(VALIDATION_EXCEPTION_GUIDANCE,code)?VALIDATION_EXCEPTION_GUIDANCE[code]:undefined;
         return [{
           code,
           severity: typeof issue.severity === 'string' && /^[a-z]{1,20}$/.test(issue.severity)
             ? issue.severity : 'error',
-          ...(typeof issue.message === 'string' && issue.message.length <= 500
-            ? { message: issue.message } : {}),
-          ...(typeof issue.suggested_action === 'string' && issue.suggested_action.length <= 500
-            ? { suggested_action: issue.suggested_action } : {}),
+          ...(guidance || {
+            ...(typeof issue.message === 'string' && issue.message.length <= 500 ? {message:issue.message} : {}),
+            ...(typeof issue.suggested_action === 'string' && issue.suggested_action.length <= 500 ? {suggested_action:issue.suggested_action} : {}),
+          }),
         }];
       })
       : [];
@@ -544,7 +571,7 @@ function sanitizeMetadataSearchResult(body) {
 }
 
 function redactHttpErrorDetail(kind, caller) {
-  if (kind === 'validate') return collapsedValidationDetail(caller);
+  if (kind === 'validate' && !isTrustedHumanOrSchedule(caller)) return collapsedValidationDetail(caller);
   return {
     status: 'error',
     upstream_detail_redacted: true,
@@ -630,30 +657,7 @@ function serviceHeaders(runtimeConfig) {
 }
 
 function postJsonOverUnixSocket(socketPath, path, payload, runtimeConfig) {
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify(payload);
-    const req = httpRequest({
-      socketPath,
-      path,
-      method: 'POST',
-      headers: {
-        ...serviceHeaders(runtimeConfig),
-        'content-length': Buffer.byteLength(body),
-      },
-    }, (res) => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => {
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          status: res.statusCode,
-          text: async () => Buffer.concat(chunks).toString('utf8'),
-        });
-      });
-    });
-    req.on('error', reject);
-    req.end(body);
-  });
+  return requestServiceJson({socketPath,path,payload,headers:serviceHeaders(runtimeConfig)});
 }
 
 function postJsonOverUrl(endpoint, payload, runtimeConfig) {
@@ -664,28 +668,7 @@ function postJsonOverUrl(endpoint, payload, runtimeConfig) {
       body: JSON.stringify(payload),
     });
   }
-  const url = new URL(endpoint);
-  const transport = url.protocol === 'https:' ? httpsRequest : httpRequest;
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify(payload);
-    const headers = {
-      ...serviceHeaders(runtimeConfig),
-      'content-length': Buffer.byteLength(body),
-    };
-    const req = transport(url, { method: 'POST', headers }, (res) => {
-      const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => {
-        resolve({
-          ok: res.statusCode >= 200 && res.statusCode < 300,
-          status: res.statusCode,
-          text: async () => Buffer.concat(chunks).toString('utf8'),
-        });
-      });
-    });
-    req.on('error', reject);
-    req.end(body);
-  });
+  return requestServiceJson({url:endpoint,payload,headers:serviceHeaders(runtimeConfig)});
 }
 
 function discardStagedOutboundArtifact(path) {
@@ -703,17 +686,26 @@ function requestedOutputs(args) {
   return ['analysis'];
 }
 
-async function runResultAgent(result, args, runtimeConfig, timeoutMs) {
+async function runResultAgent(result, args, runtimeConfig, timeoutMs, modelCapacity, toolPolicy) {
+  const resourceActor = privateToolForCurrentCall()?.resourceActor;
+  const registered = toolPolicy?.privateResourceContext(privateToolForCurrentCall());
+  const resourceHint = resourceActor?.mode === 'bot' ? `\n\n飞书资源身份由宿主固定为当前机器人应用 ${resourceActor.appId}；使用同一通用 lark-cli --as bot。创建、读取、字段、记录及转交均使用原工具，不执行删除或隐含删除的复合快捷命令。转交只能给当前真实提问人：member_type=openid、member_id=${resourceActor.ownerOpenId}；type=bitable、remove_old_owner=false、old_owner_perm=edit、stay_put=false。资源范围由宿主的签名创建 ACK 和当前结果版本核验，不限于本轮新建。按各步实际 ACK 报告，不得把存在当作写入或转交完成。缺应用权限时报告实际权限错误，不申请个人 OAuth。` : '';
+  const checkpointHint = registered ? `\n\n受信资源定位（不是完成证明或执行授权）：${JSON.stringify(registered)}。优先核验并使用已登记资源，不能为绕过未知步骤而重建。旧未决请求保持隔离，不重放；请求受控工具时由宿主独立核验当前身份、授权、目标及防重复状态。` : '';
+  const originalQuestion = typeof args.question === 'string' && args.question.trim()
+    ? args.question.trim() + resourceHint + checkpointHint : '请基于本次查询结果生成用户要求的产物' + resourceHint + checkpointHint;
   return runIsolatedResultAgent({
     result,
-    question: typeof args.question === 'string' && args.question.trim()
-      ? args.question.trim()
-      : '请基于本次查询结果生成用户要求的产物',
+    question: toolPolicy?.blocked ? `${originalQuestion}\n\n宿主恢复约束：此前外部写入的副作用仍未确认。可信只读调用和本地分析/文件可继续。外部写入必须经过现有受控工具的身份、资源目标和意图核验；未知或已执行的同一请求不得重放。所需安全凭证或通道缺失则停止。不由模型换 ID 或清除旧未决。按本轮实际 ACK 报告完成或缺项，并单独保留旧外部操作未知；整体 degraded 不代表本轮所有产物失败。` : originalQuestion,
+    trustedResourceUrls: registered?.url ? [registered.url] : [],
     requestedOutputs: requestedOutputs(args),
+    analysisDetail: args.analysis_detail,
+    resultRequirements: args.result_requirements,
     runtimeConfig,
     pluginHome: nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'),
     onTestExceptionUsed: hostname => resultStoreFor().auditModelEndpointException(hostname),
     timeoutMs,
+    modelCapacity,
+    executeHostTool: toolPolicy ? toolPolicy.wrap(privateToolForCurrentCall()) : privateToolForCurrentCall(),
   });
 }
 
@@ -733,7 +725,20 @@ function resultAgentAuditDetail(trace, result) {
     inputHash: detail.inputHash,
     outputHash: detail.outputHash,
     inputRowCount: detail.inputRowCount,
+    inputEncoding: detail.inputEncoding, inputBytes: detail.inputBytes,
+    ...safePlanningAudit(detail),
+    executionStrategy:detail.executionStrategy, originalInputBytes:detail.originalInputBytes,originalInputTokens:detail.originalInputTokens,
+    sourceInputHash:detail.sourceInputHash,chunkCoverageHash:detail.chunkCoverageHash,
+    chunkCount:detail.chunkCount,chunkSucceeded:detail.chunkSucceeded,chunkRetries:detail.chunkRetries,
+    chunkSourceUnits:detail.chunkSourceUnits,chunkCoveredUnits:detail.chunkCoveredUnits,chunkPlanPreflights:detail.chunkPlanPreflights,
+    chunkWallTimeMs:detail.chunkWallTimeMs,chunkEvidenceRounds:detail.chunkEvidenceRounds,
+    completenessStatus: detail.completenessStatus, completenessFailure:safeCompletenessFailure(detail.completenessFailure), expectedSummaryRows: detail.expectedSummaryRows, actualSummaryRows: detail.actualSummaryRows,
+    tokenBudgetStatus: detail.tokenBudgetStatus, tokenBudgetMargin: detail.tokenBudgetMargin, modelBudgetPreflights: detail.modelBudgetPreflights,
+    providerErrorCategory: detail.providerErrorCategory,
+    contextLimitTokens: detail.contextLimitTokens, inputTokens: detail.inputTokens,
+    modelBudgetReductions: detail.modelBudgetReductions,
     latencyMs: detail.latencyMs,
+    ...safeNativeTiming(detail),
     httpStatus: detail.httpStatus,
     modelAttemptCount: detail.modelAttemptCount,
     modelRetriesUsed: detail.modelRetriesUsed,
@@ -744,15 +749,23 @@ function resultAgentAuditDetail(trace, result) {
     modelMaxTokens: detail.modelMaxTokens, modelTokenCap: detail.modelTokenCap,
     modelEnableThinking: detail.modelEnableThinking, modelTemperature: detail.modelTemperature,
     promptTokens: detail.promptTokens, completionTokens: detail.completionTokens,
+    cachedPromptTokens: detail.cachedPromptTokens,
     reasoningTokens: detail.reasoningTokens, finishReason: detail.finishReason,
     analysisRedactionUsed: detail.analysisRedactionUsed,
   };
 }
 
+
 function resultAgentAuditStatus(error) {
   const code = error instanceof Error ? error.message : '';
   const safeCodes = new Set([
+    'result_agent_chunk_failed', 'result_agent_chunk_limit_exceeded', 'result_agent_chunk_source_limit_exceeded',
+    'result_agent_chunk_unit_too_large', 'result_agent_chunk_coverage_invalid', 'result_agent_chunk_evidence_limit_exceeded',
+    'result_agent_invalid_chunk_config', 'result_agent_invalid_chunk_facts', 'result_agent_invalid_chunk_evidence',
+    'result_agent_result_incomplete', 'result_agent_context_budget_exceeded', 'result_agent_token_budget_unavailable', 'result_agent_invalid_result_requirements',
     'result_agent_output_truncated', 'result_agent_invalid_model_config', 'result_agent_invalid_retry_config',
+    'result_agent_free_text_not_allowed',
+    'result_agent_invalid_analysis_detail',
     'result_agent_not_configured',
     'result_agent_endpoint_not_allowed',
     'result_agent_payload_too_large',
@@ -761,16 +774,28 @@ function resultAgentAuditStatus(error) {
     'result_agent_context_invalid',
     'result_agent_schema_missing',
     'result_agent_invalid_rows',
-    'result_agent_timeout',
-    'result_agent_ipc_payload_too_large',
+    'result_agent_external_tool_outcome_unknown',
+    'result_agent_timeout','result_agent_view_limit_exceeded','result_agent_invalid_context_mode',
+    'result_agent_ipc_payload_too_large', 'result_agent_ipc_response_too_large',
+    'result_agent_transfer_invalid','result_agent_transfer_too_large','result_agent_transfer_write_failed',
     'result_agent_ipc_invalid_response',
     'result_agent_worker_failed',
+    'result_agent_cli_unsafe_directory', 'result_agent_cli_input_changed',
+    'result_agent_cli_invalid_reply', 'result_agent_cli_snapshot_failed',
+    'result_agent_cli_invalid_task', 'result_agent_cli_invalid_preview_command',
+    'result_agent_cli_invalid_runtime_roots', 'result_agent_cli_invalid_provider_request',
+    'result_agent_cli_process_exited', 'result_agent_cli_rpc_failed',
+    'result_agent_cli_stopped', 'result_agent_cli_turn_failed',
     'result_agent_process_isolation_failed',
     'result_agent_context_missing',
     'result_model_network_not_private',
     'result_agent_ungrounded_analysis',
     'result_agent_evidence_required',
     'result_agent_invalid_analysis_markdown',
+    'result_agent_invalid_analysis_presentation',
+    'result_agent_invalid_analysis_table',
+    'result_agent_complex_table_requires_summary',
+    'result_agent_display_labels_required',
     'result_agent_invalid_calculations',
     'result_agent_invalid_calculation_operation',
     'result_agent_invalid_calculation_operand',
@@ -783,6 +808,9 @@ function resultAgentAuditStatus(error) {
 }
 
 function resultAgentAuditAction(errorCode) {
+  if(errorCode==='result_agent_result_incomplete'||errorCode==='result_agent_invalid_result_requirements') return 'result_validation';
+  if(errorCode.includes('chunk_')) return 'chunk_analysis';
+  if(errorCode==='result_agent_context_budget_exceeded'||errorCode==='result_agent_token_budget_unavailable') return 'input_budget';
   if (['result_agent_not_configured', 'result_agent_invalid_model_config', 'result_agent_invalid_retry_config'].includes(errorCode)) return 'model_config';
   if (errorCode === 'result_agent_endpoint_not_allowed'
     || errorCode === 'result_model_network_not_private') return 'endpoint_validation';
@@ -790,16 +818,10 @@ function resultAgentAuditAction(errorCode) {
   if (errorCode.includes('context') || errorCode.includes('schema') || errorCode.includes('rows')) {
     return 'result_validation';
   }
-  if (errorCode.includes('ipc') || errorCode.includes('worker') || errorCode.includes('process_isolation')) {
+  if (errorCode.includes('transfer') || errorCode.includes('ipc') || errorCode.includes('worker') || errorCode.includes('process_isolation')) {
     return 'worker_isolation';
   }
   return 'result_processing';
-}
-
-function resultAgentMayUseDeterministicFallback(errorCode) {
-  return errorCode === 'result_agent_not_configured'
-    || errorCode === 'result_agent_timeout'
-    || /^result_agent_http_5[0-9]{2}$/.test(errorCode);
 }
 
 function markdownCell(value) {
@@ -817,52 +839,30 @@ function markdownCell(value) {
     .replace(/[\r\n]+/g, ' ');
 }
 
-function fallbackMarkdownCell(value) {
-  if (value === null || value === undefined) return 'NULL';
-  if (!['string', 'number', 'boolean', 'bigint'].includes(typeof value)) {
-    return '[暂不支持展示的复杂值]';
-  }
-  const text = String(value);
-  return markdownCell(text.length > 100 ? `${text.slice(0, 97)}...` : text);
-}
-
 function deterministicContextLines(result) {
   return renderQueryContext(result?.result_context);
 }
 
-function deterministicAnalysisFallback(result, args, errorCode) {
+function deterministicAnalysisFallback(result, args, errorCode, diagnostic = {}) {
+  if(errorCode==='result_agent_result_incomplete')return incompleteResultFailure(result,errorCode);
   const outputs = requestedOutputs(args);
   if (outputs.length !== 1 || outputs[0] !== 'analysis') return null;
-  const columns = (Array.isArray(result.columns) ? result.columns : [])
-    .map(column => typeof column === 'string' ? column : column?.name)
-    .filter(column => typeof column === 'string' && column.trim())
-    .map(column => column.trim());
+  // A failed analysis has no approved business presentation. Projecting only
+  // the first rows/columns can hide rule distinctions and create apparent
+  // duplicates, so failures expose status/context rather than row previews.
   const rows = Array.isArray(result.rows) ? result.rows : Array.isArray(result.data) ? result.data : [];
-  if (columns.length < 1) return null;
-  const visibleColumns = columns.slice(0, 10);
-  const visibleRows = rows.slice(0, 8);
-  const renderedRows = visibleRows.map(row => {
-    if (Array.isArray(row)) return visibleColumns.map((_, index) => fallbackMarkdownCell(row[index]));
-    if (row && typeof row === 'object') return visibleColumns.map(column => fallbackMarkdownCell(row[column]));
-    return visibleColumns.map(() => '[暂不支持展示的行]');
-  });
-  const status = safeDiagnosticCode(errorCode, 'result_agent_failed');
+  const reason = errorCode.includes('chunk_') ? '分块分析尚未全部完成，本次未生成完整业务分析。'
+    : errorCode === 'result_agent_token_budget_unavailable' ? '暂时无法核验模型输入容量，分析尚未开始。'
+    : (errorCode === 'result_agent_context_budget_exceeded' || diagnostic.providerErrorCategory === 'context_length')
+      ? '结果证据超过模型单次上下文容量，尚未生成分析。'
+      : '结果模型未能完成分析。';
   const markdown = [
-    '# 查询结果',
-    '',
-    `> 数据查询已成功，但结果模型未生成通过事实校验的分析（${status}）。以下直接展示 Data MCP 的可信原始结果。`,
-    '',
-    '## 数据明细',
-    '',
-    `| ${visibleColumns.map(markdownCell).join(' | ')} |`,
-    `| ${visibleColumns.map(() => '---').join(' | ')} |`,
-    ...renderedRows.map(row => `| ${row.join(' | ')} |`),
-    ...(rows.length > visibleRows.length || columns.length > visibleColumns.length
-      ? ['', `当前消息展示前 ${visibleRows.length} 行、前 ${visibleColumns.length} 列；本次查询共 ${rows.length} 行、${columns.length} 列。`]
-      : []),
-    '',
+    '# 分析暂未完成',
+    `数据查询已成功，返回 ${rows.length} 行记录。${reason}`,
+    '本次没有可用的业务分析。',
+    `诊断编号：${safeDiagnosticCode(errorCode, 'result_agent_failed')}`,
     ...deterministicContextLines(result),
-  ].join('\n');
+  ].join('\n\n');
   if (Buffer.byteLength(markdown) > 16 * 1024) return null;
   return { markdown, files: [] };
 }
@@ -928,7 +928,20 @@ function deterministicDlcFailure(result, args) {
   };
 }
 
+function incompleteResultFailure(result, errorCode) {
+  const cut=result.truncated===true||result.truncation_uncertain===true||result.user_limit_reached===true;
+  const limit=Number.isSafeInteger(result.effective_limit)&&result.effective_limit>0?`（当前查询行数边界${result.effective_limit}）`:'';
+  return {markdown:[
+    '# 查询结果不完整',
+    cut?`返回结果已截断或达到查询行数边界${limit}，尚未送入结果模型。`:'返回结果未通过预期行数或对象覆盖核对，尚未送入结果模型。',
+    '本次没有可用的完整业务分析。保留的结果仍是当前已返回的记录，压缩或再次分析不能补回未返回的明细。',
+    '核实数据库/服务上限及完整性条件后，需要沿用已确认的业务范围重新校验并执行新计划；不要复用旧计划或把残缺缓存当作完整结果。',
+    `诊断编号：${errorCode}`,
+  ].join('\n\n'),files:[]};
+}
+
 function deterministicResultAgentFailure(result, args, errorCode) {
+  if(errorCode==='result_agent_result_incomplete')return incompleteResultFailure(result,errorCode);
   const queryId = safeDiagnosticCode(result?.query_id, null);
   const planId = safeDiagnosticCode(args.query_plan_id, null);
   const action = resultAgentAuditAction(errorCode);
@@ -983,6 +996,7 @@ function storedPayload(args, result) {
     query: {
       sql: args.sql,
       datasource: typeof args.datasource === 'string' ? args.datasource : 'tchouse-c',
+      ...(args.result_requirements ? {result_requirements:normalizeResultRequirements(args.result_requirements)} : {}),
     },
     result: result ? storableQueryResult(result) : null,
   };
@@ -1008,7 +1022,7 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
     try {
       identity = activeResultIdentity(caller);
       store = resultStoreFor(caller);
-      const previous = store.read(identity);
+      const previous = store.read(identity, Date.now(), true);
       if (previous.status === 'active') previousRevision = {
         version: previous.record.version, generationId: previous.record.generationId,
       };
@@ -1027,6 +1041,15 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
       return { error: fixedFollowupResult('result_binding_unavailable') };
     }
   }
+  try { normalizeResultRequirements(args.result_requirements); } catch {
+    if(store && Number.isSafeInteger(reservedVersion)) store.clearIfVersion(identity,reservedRevision());
+    return {error:fixedFollowupResult('result_agent_invalid_result_requirements')};
+  }
+  const preparationDeadline = deliveryStartedAt + DELIVERY_BUDGET_MS - DIRECT_DELIVERY_RESERVE_MS;
+  const capacityPreparation = startResultPreparation(() => prepareModelCapacity({ runtimeConfig,
+    deadlineMs: preparationDeadline,
+    onTestExceptionUsed: hostname => resultStoreFor().auditModelEndpointException(hostname),
+  }), { deadlineMs: preparationDeadline });
   let result;
   try {
     result = await callDataMcpService('run', caller, args, runtimeConfig);
@@ -1064,14 +1087,22 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
         : {}),
     };
   }
-  let authored;
+  const cachePayload = storedPayload(args, result);
+  const cachePreparation = store ? startResultPreparation(() => store.preparePayload(cachePayload),
+    { deadlineMs: preparationDeadline }) : undefined;
+  let authored; let analysisOutcome; let externalUnresolved = false;
   try {
+    const toolPolicy = store && identity ? resultExternalToolPolicy(store, identity, reservedRevision()) : undefined;
+    const modelCapacity = await capacityPreparation.finish();
     authored = await runResultAgent(
       result,
       args,
       runtimeConfig,
       DELIVERY_BUDGET_MS - DIRECT_DELIVERY_RESERVE_MS - (Date.now() - deliveryStartedAt),
+      modelCapacity,
+      toolPolicy,
     );
+    externalUnresolved = toolPolicy?.complete() === true;
   } catch (error) {
     const errorCode = resultAgentAuditStatus(error);
     if (store && identity) {
@@ -1091,19 +1122,26 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
         );
       } catch { /* best-effort non-sensitive audit */ }
     }
-    authored = deterministicAnalysisFallback(result, args, errorCode)
+    authored = deterministicAnalysisFallback(result, args, errorCode, error?.resultAgentAudit)
       || deterministicResultAgentFailure(result, args, errorCode);
+    analysisOutcome = analysisOutcomeFor(error?.resultAgentAudit,errorCode);
   }
   let committedVersion;
   const authoredAudit = authored.audit;
+  if (authoredAudit) analysisOutcome = analysisOutcomeFor(authoredAudit,
+    externalUnresolved ? 'result_agent_external_tool_outcome_unknown' : undefined);
   delete authored.audit;
   if (store && Number.isSafeInteger(reservedVersion)) {
     try {
+      const preparedPayload = await cachePreparation.finish();
       committedVersion = store.replaceIfVersion(
         identity,
         reservedRevision(),
-        storedPayload(args, result),
+        cachePayload,
+        Date.now(),
+        preparedPayload,
       ).version;
+      analysisOutcome={...analysisOutcome,storage:{status:'available',can_continue:true}};
       if (authoredAudit) {
         try {
           store.audit(
@@ -1131,15 +1169,23 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
         } catch { /* best-effort non-sensitive audit */ }
         return { error: fixedFollowupResult('result_superseded') };
       }
-      store.clearIfVersion(identity, reservedRevision());
-      try { store.audit(identity, caller.turnId || 'initial', args.question || '', null, 'storage_failed'); }
-      catch { /* best-effort non-sensitive audit */ }
+      // Keep the already-reserved small record as a metadata anchor. No rows
+      // are saved, but generation-scoped delivery receipts remain queryable.
+      try {store.assertMetadataVersion(identity,reservedRevision());}
+      catch {for(const file of authored.files||[])discardStagedOutboundArtifact(file.path);return {error:fixedFollowupResult('result_superseded')};}
+      committedVersion=reservedVersion;
+      const code=storageFailureCode(error);
+      analysisOutcome={...analysisOutcome,storage:{status:'unavailable',can_continue:false,error_code:code}};
+      authored.markdown+='\n\n> 本次结果未能保存，后续追问暂不可用。';
+      try { store.audit(identity, caller.turnId || 'initial', args.question || '', reservedVersion, 'storage_failed',Date.now(),{errorCode:code,...error?.storageAudit}); }
+      catch { /* best-effort non-sensitive audit; delivery receipt still attempted */ }
     }
   }
   return {
     delivery: {
       schemaVersion: 1,
       deliveryId: `data-result-${randomUUID()}`,
+      analysisOutcome,
       markdown: authored.markdown,
       ...(authored.files.length ? { files: authored.files } : {}),
       responseKind: 'final',
@@ -1166,23 +1212,36 @@ async function continueQueryResult(caller, args, runtimeConfig) {
     store.audit(identity, caller.turnId, question, null, active.status);
     return { error: fixedFollowupResult(active.status) };
   }
+  if(!active.record.payload?.result)return {error:fixedFollowupResult('followup_result_unavailable')};
   const outputScopes = [...new Set(requestedOutputs(args))];
   if (!outputScopes.length || outputScopes.some(output => !['analysis', 'chart', 'excel', 'pdf', 'document'].includes(output))) {
     return { error: fixedFollowupResult('invalid_followup_request') };
   }
   if (!store.reserveTurn(identity, caller.turnId, Date.now(), outputScopes)) {
     store.audit(identity, caller.turnId, question, active.record.version, 'rate_limited');
-    return { error: fixedFollowupResult('rate_limited') };
+    return { error: {
+      ...fixedFollowupResult('rate_limited'),
+      reason: 'followup_output_already_reserved',
+      task_accepted: false,
+      message: 'A requested output category is already reserved for this trusted turn. This attempt did not start processing. Check the existing task status; do not automatically retry, invent a turn, or change output categories to bypass the guard. No timed retry is promised.',
+    } };
   }
   const expectedVersion = active.record.version;
   const expectedRevision = { version: expectedVersion, generationId: active.record.generationId };
   const payload = active.record.payload;
+  let authored;
   try {
     if (!payload.result) throw new Error('followup_result_unavailable');
-    const authored = await runResultAgent(payload.result, {
+    store.audit(identity, caller.turnId, question, expectedVersion, 'result_processing_started', Date.now(), {
+      generationId: expectedRevision.generationId,
+    });
+    const toolPolicy = resultExternalToolPolicy(store, identity, expectedRevision, { recover: true });
+    authored = await runResultAgent(payload.result, {
       ...args,
+      result_requirements:payload.query?.result_requirements,
       question,
-    }, runtimeConfig);
+    }, runtimeConfig, undefined, undefined, toolPolicy);
+    const externalUnresolved = toolPolicy.complete();
     store.audit(
       identity,
       caller.turnId,
@@ -1192,14 +1251,20 @@ async function continueQueryResult(caller, args, runtimeConfig) {
       Date.now(),
       resultAgentAuditDetail(authored.audit, payload.result),
     );
+    const completedOutcome={...analysisOutcomeFor(authored.audit,
+      externalUnresolved ? 'result_agent_external_tool_outcome_unknown' : undefined),
+      storage: { status: 'available', can_continue: true }};
     delete authored.audit;
-    store.assertVersion(identity, expectedRevision);
+    store.assertMetadataVersion(identity, expectedRevision);
     store.touch(identity, expectedRevision);
-    store.audit(identity, caller.turnId, question, expectedVersion, 'delivery_requested');
+    store.audit(identity, caller.turnId, question, expectedVersion, 'delivery_requested', Date.now(), {
+      generationId: expectedRevision.generationId,
+    });
     return {
       delivery: {
         schemaVersion: 1,
         deliveryId: `data-followup-${randomUUID()}`,
+        analysisOutcome: completedOutcome,
         markdown: authored.markdown,
         ...(authored.files.length ? { files: authored.files } : {}),
         responseKind: 'final',
@@ -1207,17 +1272,23 @@ async function continueQueryResult(caller, args, runtimeConfig) {
       resultGuard: { store, identity, ...expectedRevision },
     };
   } catch (error) {
+    // Ownership transfers only on return to sendPreparedDirectReply. Until
+    // then a failed CAS, touch or audit must discard every authored snapshot.
+    for (const file of authored?.files || []) discardStagedOutboundArtifact(file.path);
     if (error?.message === 'result_store_version_changed') {
-      store.audit(identity, caller.turnId, question, expectedVersion, 'result_superseded');
+      try { store.audit(identity, caller.turnId, question, expectedVersion, 'result_superseded'); }
+      catch { /* preserve the safe result even if the audit writer failed */ }
       return { error: fixedFollowupResult('result_superseded') };
     }
     const errorCode = resultAgentAuditStatus(error);
-    store.audit(identity, caller.turnId, question, expectedVersion, 'delivery_failed', Date.now(), {
+    try { store.audit(identity, caller.turnId, question, expectedVersion, 'result_processing_failed', Date.now(), {
       ...resultAgentAuditDetail(error?.resultAgentAudit, payload.result),
       action: resultAgentAuditAction(errorCode),
       errorCode,
-    });
-    return { error: fixedFollowupResult('delivery_failed') };
+      generationId: expectedRevision.generationId,
+      processingFailure: followupProcessingFailure(errorCode),
+    }); } catch { /* preserve the safe failure when audit storage is unavailable */ }
+    return { error: followupProcessingFailure(errorCode) };
   }
 }
 
@@ -1258,10 +1329,10 @@ async function sendPreparedDirectReply(caller, prepared) {
     let delivered = false;
     const observeReceipt = receipt => {
       if (guard) guard.store.audit(guard.identity, caller.turnId, '', guard.version,
-        'delivery_receipt', Date.now(), { generationId: guard.generationId, deliveryReceipt: { deliveryId: prepared.delivery.deliveryId, ...receipt } });
+        'delivery_receipt', Date.now(), { generationId: guard.generationId, analysisOutcome: prepared.delivery.analysisOutcome, deliveryReceipt: { deliveryId: prepared.delivery.deliveryId, ...receipt } });
     };
     try {
-      if (guard) guard.store.assertVersion(guard.identity, guard);
+      if (guard) guard.store.assertMetadataVersion(guard.identity, guard);
       observeReceipt({ status: 'pending' });
       const responseKind = guard && !guard.store.reserveTurn(guard.identity, caller.turnId, Date.now(), ['delivery_primary'])
         ? 'auxiliary' : 'final';
@@ -1582,7 +1653,7 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
       status: 'error',
       result_class: 'inconclusive',
       error_code: 'data_mcp_service_unreachable',
-      message: `Data MCP 服务不可达：${err instanceof Error ? err.message : String(err)}`,
+      message: 'Data MCP 服务不可达',
       suggested_action: '请确认 Python Data MCP API 已在本机启动，或联系服务维护方检查 endpoint 配置',
     };
   }
@@ -1645,7 +1716,7 @@ async function callSnapshotService(kind, caller, payload, runtimeConfig) {
       status: 'error',
       ...(isAudit ? { result_class: 'inconclusive', verdict: 'inconclusive' } : {}),
       error_code: isAudit ? 'access_audit_service_unreachable' : 'metadata_snapshot_service_unreachable',
-      message: `Data MCP ${isAudit ? '审计' : '快照'}服务不可达：${err instanceof Error ? err.message : String(err)}`,
+      message: `Data MCP ${isAudit ? '审计' : '快照'}服务不可达`,
       suggested_action: `请维护方恢复同一 Unix socket 上的 Data MCP ${isAudit ? '审计' : '快照'}服务`,
     };
   }
@@ -1681,6 +1752,12 @@ async function handleToolCall(request) {
     return;
   }
 
+  let modelMode;
+  try { modelMode = dataMcpModelMode(); }
+  catch {
+    ok(request.id, jsonTool({ status: 'error', error_code: 'data_mcp_model_mode_invalid', message: 'data_mcp_model_mode_invalid' }));
+    return;
+  }
   let runtimeConfig;
   try {
     runtimeConfig = runtimeConfigForCaller(caller);
@@ -1694,14 +1771,32 @@ async function handleToolCall(request) {
   }
 
   const name = request.params?.name;
+  if (name === 'inspect_registered_resources_for_user') {
+    if (modelMode !== 'dual' || Object.keys(argsFrom(request)).length) {
+      ok(request.id, jsonTool({status:'unavailable',error_code:'invalid_resource_inspection_request'}));
+      return;
+    }
+    try {
+      const execute=privateToolForCurrentCall();
+      if(typeof execute?.readOnly!=='function'){
+        ok(request.id,jsonTool({status:'unavailable',error_code:'resource_inspection_channel_unavailable',unknown_preserved:true}));return;
+      }
+      const identity=activeResultIdentity(caller);
+      ok(request.id,jsonTool(await inspectRegisteredResources({store:resultStoreFor(caller),identity,execute})));
+    } catch { ok(request.id,jsonTool({status:'unavailable',error_code:'resource_inspection_unavailable',unknown_preserved:true})); }
+    return;
+  }
   if (name === 'get_query_delivery_status_for_user') {
-    if (dataMcpModelMode() !== 'dual' || Object.keys(argsFrom(request)).length) {
+    if (modelMode !== 'dual' || Object.keys(argsFrom(request)).length) {
       ok(request.id, jsonTool(fixedFollowupResult('invalid_delivery_status_request')));
       return;
     }
     try {
       const identity = activeResultIdentity(caller);
-      ok(request.id, jsonTool(resultStoreFor(caller).deliveryStatus(identity)));
+      const status = resultStoreFor(caller).deliveryStatus(identity);
+      ok(request.id, jsonTool(status.status === 'host_status_required'
+        ? { ...status, pluginId: nonBlankProcessEnv('BOTMUX_PLUGIN_ID') ?? 'data-mcp' }
+        : status));
     } catch {
       ok(request.id, jsonTool(fixedFollowupResult('delivery_status_unavailable')));
     }
@@ -1711,7 +1806,9 @@ async function handleToolCall(request) {
     ok(request.id, jsonTool({
       ok: true,
       trustedCaller: callerDiagnostic(caller),
-      modelMode: dataMcpModelMode(),
+      modelMode,
+      privateToolChannelReady: typeof privateToolForCurrentCall() === 'function',
+      privateResourceIdentity: privateToolForCurrentCall()?.resourceActor?.mode ?? null,
       pluginId: process.env.BOTMUX_PLUGIN_ID ?? null,
       sessionId: nonBlankProcessEnv('BOTMUX_SESSION_ID') ?? null,
       queryPlanContextSource: trustedQueryPlanContext()?.source ?? null,
@@ -1732,13 +1829,13 @@ async function handleToolCall(request) {
       ok: true,
       trustedCaller: callerDiagnostic(caller),
       status: 'plan_only',
-      modelMode: dataMcpModelMode(),
+      modelMode,
       nextSteps: [
         'resolve trusted caller to enterprise email / data account on Data MCP service side',
         'look up metadata dictionary for candidate tables and metric definitions on Data MCP service side',
         'ask user to confirm ambiguous scope/date/region',
         'generate read-only SQL only after scope is clear',
-        dataMcpModelMode() === 'dual'
+        modelMode === 'dual'
           ? 'call validate_sql_for_user, then deliver_query_result_for_user when validation succeeds; use continue_query_result_for_user for the bound result; do not resend delivered contents'
           : 'call validate_sql_for_user, then run_query_for_user when validation succeeds',
       ],
@@ -1752,7 +1849,7 @@ async function handleToolCall(request) {
     return;
   }
 
-  if (name === 'run_query_for_user' && dataMcpModelMode() === 'single') {
+  if (name === 'run_query_for_user' && modelMode === 'single') {
     ok(request.id, jsonTool(await callDataMcpService('run', caller, argsFrom(request), runtimeConfig)));
     return;
   }
@@ -1770,7 +1867,7 @@ async function handleToolCall(request) {
   }
 
   if (name === 'deliver_query_result_for_user') {
-    if (dataMcpModelMode() !== 'dual') {
+    if (modelMode !== 'dual') {
       error(request.id, -32602, `unknown_tool:${String(name)}`);
       return;
     }
@@ -1793,7 +1890,7 @@ async function handleToolCall(request) {
   }
 
   if (name === 'continue_query_result_for_user') {
-    if (dataMcpModelMode() !== 'dual') {
+    if (modelMode !== 'dual') {
       error(request.id, -32602, `unknown_tool:${String(name)}`);
       return;
     }
@@ -1808,7 +1905,7 @@ async function handleToolCall(request) {
     try {
       prepared = await continueQueryResult(caller, argsFrom(request), runtimeConfig);
     } catch {
-      prepared = { error: fixedFollowupResult('delivery_failed') };
+      prepared = { error: followupProcessingFailure('') };
     }
     const result = await sendPreparedDirectReply(caller, prepared);
     ok(request.id, result?._meta?.botmuxHostDelivery ? result : jsonTool(result));
@@ -1903,11 +2000,14 @@ function toolSchemas() {
     },
     {
       name: 'deliver_query_result_for_user',
-      description: 'Execute one approved query once, pass rows/schema/context to the internal result Agent, and deliver the Agent-authored response and requested artifacts directly to the original trusted Feishu conversation.',
+      description: 'Execute one approved query once, pass rows/schema/context to the internal result Agent, and deliver the Agent-authored response and requested artifacts directly to the original trusted Feishu conversation. When the existing protected plugin capability and private tool authorization are configured, the internal Agent also uses the same ordinary lark-cli under the host-bound resource identity (bot or user as configured) for explicitly requested Lark resources. Resource identity is separate from the trusted human query identity and cannot be selected by model arguments. Missing bot application permissions do not authorize a personal OAuth fallback. Preserve these resource requirements in question; requested_outputs describes artifact categories, not a list of allowed business capabilities.',
       inputSchema: {
         type: 'object',
         properties: {
           sql: { type: 'string' },
+          result_requirements: resultRequirementsSchema,
+          analysis_detail: { type: 'string', enum: ['adaptive', 'brief'], default: 'adaptive',
+            description: 'Use brief only when the user requests a concise answer: one direct answer plus material caveats; no repeated findings/sections or tables. Adaptive preserves full analysis structure. Does not change model thinking, output-token budget or requested files.' },
           datasource: { type: 'string', enum: datasourceIds, default: defaultDatasource },
           query_plan_id: { type: 'string' },
           question: {
@@ -1930,12 +2030,17 @@ function toolSchemas() {
     },
     {
       name: 'get_query_delivery_status_for_user',
-      description: 'Read only the current trusted caller/app/session bound delivery status and provider message IDs. No SQL/model call, result text, rows, filenames or local paths. In protected mode host_status_required delegates final state to botmux_result_delivery_status. Pending/unknown is not permission to resend.',
+      description: 'Read only the current trusted caller/app/session bound delivery status, safe analysis outcome (completed/degraded/unknown) and provider message IDs. Transport delivered is not proof of model success. No SQL/model call, result text, rows, filenames or local paths. In protected mode host_status_required delegates final state to botmux_result_delivery_status. Pending/unknown is not permission to resend.',
       inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
+    ...(dataMcpModelMode() === 'dual' ? [{
+      name: 'inspect_registered_resources_for_user',
+      description: 'Explicit read-only diagnosis of the current trusted human/app/session/result-bound signed Lark resource checkpoints. Uses the private bot executor; never exports credentials. Performs only exact Base/table GETs, returning identity binding, existence and bounded structural counts or fixed error codes; no SQL/model, rows, field names, arbitrary IDs, writes, retries or journal settlement. CLI success does not expose HTTP status; unavailable status remains unknown. Does not resume a business task.',
+      inputSchema: {type:'object',properties:{},additionalProperties:false},
+    }] : []),
     {
       name: 'continue_query_result_for_user',
-      description: 'Continue from the caller-bound stored result through the internal result Agent without re-querying or exposing result data to the calling model.',
+      description: 'Continue from the caller-bound stored result through the internal result Agent without re-querying or exposing result data to the calling model. Each requested output category can be reserved once per trusted turn. A rate_limited response with reason=followup_output_already_reserved and task_accepted=false means this attempt did not start processing; inspect the existing task status, do not automatically retry or bypass the guard by changing categories or identity. It is not a timed cooldown.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1943,6 +2048,8 @@ function toolSchemas() {
             type: 'string', minLength: 1, maxLength: 4000,
             description: 'Faithfully pass the user\'s follow-up task and requested depth for the existing caller-bound result. Do not replace it with a narrower statistics checklist or add unrequested restrictions. Preserve requested structure, emphasis and comparisons. Brief means concise wording, not a narrower analysis goal; this tool does not re-query data.',
           },
+          analysis_detail: { type: 'string', enum: ['adaptive', 'brief'], default: 'adaptive',
+            description: 'Select brief only for an explicitly concise user request; preserves the question and requested files while using one answer plus caveats.' },
           requested_outputs: {
             type: 'array', minItems: 1, maxItems: 5, uniqueItems: true,
             items: { type: 'string', enum: ['analysis', 'excel', 'pdf', 'chart', 'document'] },
@@ -2053,6 +2160,7 @@ input.on('line', (line) => {
     send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Parse error' } });
     return;
   }
+  if (request.method === 'notifications/cancelled') { cancelPrivateToolCall(request.params?.requestId); return; }
   if (request.id === undefined) return;
   if (request.method === 'initialize') {
     ok(request.id, {
@@ -2067,12 +2175,12 @@ input.on('line', (line) => {
     return;
   }
   if (request.method === 'tools/call') {
-    handleToolCall(request).catch((err) => {
+    runPrivateToolCall(request, () => handleToolCall(request)).catch((err) => {
       error(
         request.id,
         -32000,
         'data_mcp_plugin_error',
-        err instanceof Error ? err.message : String(err),
+        'internal_error',
       );
     });
     return;

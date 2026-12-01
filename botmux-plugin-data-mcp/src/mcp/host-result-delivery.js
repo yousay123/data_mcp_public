@@ -19,7 +19,10 @@ export function prepareHostResultDelivery(caller, delivery, pluginHome) {
   if (!/^data-(?:result(?:-error)?|followup)-[a-f0-9-]{36}$/.test(delivery?.deliveryId || '')) throw new DirectReplyError('invalid_host_delivery_id');
   const files = (delivery.files || []).map(file => ({
     path: assertOutboundFile(file?.path, pluginHome),
-    ...(typeof file?.name === 'string' ? { name: file.name } : {}),
+    // Native outputs keep their logical filename separate from the staged
+    // physical path. The host validates this alias; never derive it from path.
+    ...(file?.name !== undefined ? { name: file.name }
+      : file?.filename !== undefined ? { name: file.filename } : {}),
   }));
   if (files.length > 6) throw new DirectReplyError('direct_reply_attachment_failed');
   const prepared = prepareCardText(typeof delivery.markdown === 'string' ? delivery.markdown.trim() : '');

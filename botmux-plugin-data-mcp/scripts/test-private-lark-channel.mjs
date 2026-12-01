@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import { createServer, createConnection } from 'node:net';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, dirname } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const root = mkdtempSync(join(tmpdir(), 'private-lark-channel-'));
+const plugin = dirname(dirname(fileURLToPath(import.meta.url)));
+const config = { version: 1, platformUrl: 'https://platform.invalid', machineId: 'fixture-machine', machineToken: 'fixture-machine-secret', cliBinary: '/bin/echo', allowedAppIds: ['cli_fixture'] };
+const caller = { requestUserOpenId: 'ou_fixture', requestUserUnionId: 'on_fixture', requestLarkAppId: 'cli_fixture', senderType: 'user', sessionId: 'session-fixture', turnId: 'om_fixture', dispatchAttempt: 1 };
+const principal = { type: 'human', openId: caller.requestUserOpenId, unionId: caller.requestUserUnionId, appId: caller.requestLarkAppId, turnId: caller.turnId, dispatchAttempt: 1, verifiedEmail: 'fixture@example.invalid' };
+let child, server;
+try {
+  let keyRequests = 0, secretBytes = 0;
+  server = createServer(socket => { socket.once('data', data => { assert.equal(data.toString(), 'KEY\n'); keyRequests++;
+    const bytes = Buffer.from(JSON.stringify(config)); secretBytes = bytes.length; socket.end(Buffer.concat([Buffer.from(bytes.length + '\n'), bytes])); }); });
+  const socketPath = join(root, 'secret.sock'); await new Promise(resolve => server.listen(socketPath, resolve));
+  const socket = createConnection(socketPath); await once(socket, 'connect');
+  const env = { ...process.env, BOTMUX_PROTECTED_SECRET_FD: '3', BOTMUX_SESSION_ID: caller.sessionId, BOTMUX_PLUGIN_HOME: join(root, 'plugin-home'), DATA_MCP_MODEL_MODE: 'dual', KSHER_AGENT_DATA_MCP_ENV_FILE: join(root, 'absent-env') };
+  child = spawn(process.execPath, [join(plugin, 'dist/mcp/server.js')], { env, stdio: ['pipe', 'pipe', 'pipe', socket] });
+  socket.destroy();
+  let buffer = '', stderr = '', next = 0; const pending = new Map(), all = [];
+  child.stderr.on('data', data => { stderr += data; });
+  child.stdout.on('data', data => { buffer += data; for (;;) { const nl = buffer.indexOf('\n'); if (nl < 0) break;
+    const value = JSON.parse(buffer.slice(0, nl)); buffer = buffer.slice(nl + 1); all.push(value); pending.get(value.id)?.(value); pending.delete(value.id); } });
+  const call = meta => new Promise((resolve, reject) => {
+    const id = ++next, timer = setTimeout(() => reject(new Error('component_channel_timeout')), 5_000);
+    pending.set(id, value => { clearTimeout(timer); resolve(JSON.parse(value.result.content[0].text)); });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'data_mcp_identity_probe', arguments: {}, _meta: meta } }) + '\n');
+  });
+  const meta = { botmuxTrustedCaller: caller, botmuxTrustedPrincipal: principal, botmuxGrantedCapabilities: ['data-mcp.lark-tools.v1'] };
+  assert.equal((await call(meta)).privateToolChannelReady, true);
+  assert.equal((await call({ ...meta, botmuxGrantedCapabilities: [] })).privateToolChannelReady, false);
+  assert.equal((await call({ ...meta, botmuxTrustedPrincipal: { ...principal, unionId: 'on_foreign' } })).privateToolChannelReady, false);
+  assert.equal(keyRequests, 1); assert(secretBytes > 0);
+  assert(!JSON.stringify(all).includes(config.machineToken)); assert(!stderr.includes(config.machineToken));
+  console.log('existing protected fd + real MCP protocol passed: one-shot config, matched human grant, denied missing/foreign grant, no secret in receipts/logs; no platform/API call');
+} finally { child?.kill(); server?.closeAllConnections?.(); if (server) await new Promise(resolve => server.close(resolve)); rmSync(root, { recursive: true, force: true }); }
