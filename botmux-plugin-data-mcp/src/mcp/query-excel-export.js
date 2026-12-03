@@ -166,7 +166,7 @@ export async function prepareQueryExcelExport({ caller, args, sessionId, pluginH
       ...(agentHandoff ? { agentAttachmentsRoot } : {}) });
     if (agentHandoff) return { content: [{ type: 'text', text: JSON.stringify({ status: 'ready', path: staged.path,
       filename: staged.filename, row_count: staged.rowCount, bytes: staged.bytes }) }] };
-    return envelope(`Excel 导出完成。\n\n文件名：${staged.filename.replace(/[<>`*\[\]\\]/g, '_')}\n\n数据行数：${staged.rowCount}\n\n文件字节数：${staged.bytes}`, [{ path: staged.path }]);
+    return envelope(`Excel 导出完成。\n\n文件名：${staged.filename.replace(/[<>`*\[\]\\]/g, '_')}\n\n数据行数：${staged.rowCount}\n\n文件字节数：${staged.bytes}`, [{ path: staged.path, name: staged.filename }]);
   } catch (error) {
     if (staged) { try { unlinkSync(staged.path); } catch {} }
     const tooLarge = error.message === 'export_delivery_file_too_large';
