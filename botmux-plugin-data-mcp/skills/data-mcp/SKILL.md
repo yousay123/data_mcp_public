@@ -130,9 +130,16 @@ When the user describes a metric, topic, or business object instead of a table:
    the validation reason is unavailable and ask the maintainer to inspect safe
    audit codes. Do not execute without a successful plan, retry unchanged SQL
    repeatedly, or suggest switching to single-model mode to bypass the error.
-6. Execute only read-only queries after validation succeeds. Follow the tools
-   actually registered for this Bot:
-   - when `deliver_query_result_for_user` is present, use it; rows, analysis,
+6. Execute only read-only queries after validation succeeds. Select the route
+   by the requested output before checking the tools registered for this Bot:
+   - for a direct query-to-Excel export, including unchanged detail rows, always
+     use `export_query_to_excel_file` with the validated SQL and `query_plan_id`
+     in either model mode, even when `deliver_query_result_for_user` is present.
+     The service generates the workbook directly; do not send rows to the result
+     Agent just to copy them into Excel. If the export tool is unavailable,
+     report that limitation instead of falling back to the result Agent;
+   - for analysis, charts or custom analytical artifacts, when
+     `deliver_query_result_for_user` is present, use it; rows, analysis,
      and files stay on the isolated result-Agent path. For analysis-only
      output, the tool directly delivers the result and returns a metadata-only
      receipt. After `delivered=true`, do not send a second result, summary,
@@ -152,14 +159,10 @@ When the user describes a metric, topic, or business object instead of a table:
      In protected mode, `host_status_required` means custody transfer, not
      successful delivery: query `botmux_result_delivery_status` using its plugin
      ID and delivery ID. Pending/unknown is not permission to resend;
-   - when it is absent, this Bot is explicitly configured for single-model
-     operation: use `run_query_for_user` for bounded analysis. For a complete
-     query-to-Excel export, prefer `export_query_to_excel_file` after validation;
-     the existing service generates the workbook and returns only a readable
-     local file path and exact statistics. Send that path to the current
-     conversation using `botmux send --files <path>`. Ready is not delivered:
-     confirm success from the send receipt before claiming the file was sent.
-     Rows do not enter model context through this export tool.
+   - for analysis when `deliver_query_result_for_user` is absent, this Bot is
+     explicitly configured for single-model operation: use `run_query_for_user`
+     for bounded analysis. Direct Excel exports still follow the export-tool
+     route above and the mode-specific delivery rules under Result artifacts.
 7. Pass the same byte-exact SQL string to validate and run. Use trimming only to
    reject blank input; do not normalize or reformat SQL between the two calls.
 8. Keep SQL validation, account mapping, query execution limits, and audit on
@@ -190,8 +193,14 @@ When the user names a table directly:
 
 ## Result artifacts
 
-For a direct Excel export, pass byte-exact validated SQL and `query_plan_id` to
-`export_query_to_excel_file` in either mode. In single mode it returns only
+For a direct Excel export, including unchanged detail rows, always pass
+byte-exact validated SQL and `query_plan_id` to `export_query_to_excel_file` in
+either mode. This rule takes precedence over the availability of
+`deliver_query_result_for_user`: an Excel output alone does not require result
+Agent processing. Use the result Agent when the request needs analysis, charts
+or custom analytical artifacts, including a workbook containing those analyses.
+
+In single mode, `export_query_to_excel_file` returns only
 `status`, `path`, `filename`, `row_count`, `bytes`. Use `botmux send --files <path>`
 to send the actual file to the current conversation, not a download-link card.
 You may report those exact statistics, but must not claim delivery until the
@@ -205,8 +214,9 @@ narrow the scope or validate separate batches, never quietly truncate.
 On delivery failure/unknown, check the original conversation before submitting
 a new plan; do not automatically repeat execution or delivery.
 
-1. Single-model mode returns the validated query result to the calling model.
-   Dual-model mode gives the same returned rows and trusted query context to
+1. For analysis, charts and custom analytical artifacts, single-model mode
+   returns the validated query result to the calling model. Dual-model mode
+   gives the same returned rows and trusted query context to
    the internal model, which uses ordinary execution tools and local libraries
    to analyze, reshape, chart and export as the user requested. Do not prescribe
    an artifact-function sequence, fixed series count, business template or
@@ -264,9 +274,13 @@ The plugin MCP server exposes:
 - `validate_sql_for_user`: forwards explicit SQL and trusted identity to the Data MCP service for read-only validation; `execution_mode` is limited to `single|compare`.
 - `run_query_for_user`: returns the bounded result only in explicitly configured
   single-model mode; in dual-model mode it is fail-closed.
-- `deliver_query_result_for_user`: executes one validated plan once, gives
-  rows/schema/context to the internal result Agent, and delivers Agent-authored
-  analysis and requested Excel/PDF/chart/document artifacts.
+- `export_query_to_excel_file`: use for direct query-to-Excel exports in either
+  mode. The service generates the workbook without model processing of rows;
+  follow the mode-specific file/receipt delivery rules above.
+- `deliver_query_result_for_user`: use for analysis, charts or custom analytical
+  artifacts; executes one validated plan once, gives rows/schema/context to the
+  internal result Agent, and delivers Agent-authored analysis and requested
+  Excel/PDF/chart/document artifacts. Do not use it for unchanged detail exports.
   The current protocol directly delivers the result, returning only status,
   delivery/message IDs and artifact counts. The historical `model_handoff`,
   `final_markdown` and local attachment-path handoff are retired. Never resend
