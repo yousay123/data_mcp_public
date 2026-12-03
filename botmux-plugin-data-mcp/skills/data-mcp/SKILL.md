@@ -121,6 +121,15 @@ When the user describes a metric, topic, or business object instead of a table:
    explicit fields and meaningful aliases, and disclose any limit or preview.
    Do not silently discard detail required for the user's comparison.
 5. Call `validate_sql_for_user` first.
+   On current receipt-only hosts, a SQL validation rejection can appear as
+   `protected_result_unavailable` because the host withholds detailed failure
+   fields. First check the SQL against the confirmed source, table/column,
+   partition, read-only and permitted-function rules, and validate any correction
+   again. This generic error alone does not prove a private-channel failure or
+   that the SQL is necessarily wrong; if no correction is supported, report that
+   the validation reason is unavailable and ask the maintainer to inspect safe
+   audit codes. Do not execute without a successful plan, retry unchanged SQL
+   repeatedly, or suggest switching to single-model mode to bypass the error.
 6. Execute only read-only queries after validation succeeds. Follow the tools
    actually registered for this Bot:
    - when `deliver_query_result_for_user` is present, use it; rows, analysis,
