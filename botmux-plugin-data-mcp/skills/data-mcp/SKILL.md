@@ -77,6 +77,26 @@ the query result under the same confirmed business scope.
 This is a general planning workflow. Examples do not establish a fixed number
 of tables, rows, columns, a business template, or a different single/dual rule.
 
+## Quoted query-result cards in dual mode
+
+Use Feishu's native quote/reply. The host exposes only the result card's title
+as context; never read its result body, tables, images, attachments or protected
+cache, including with `quoted --raw`, history or direct APIs.
+
+- For a comment or acknowledgement (for example, "this looks wrong" or "thanks"),
+  reply directly. Do not run SQL merely because a result card was quoted.
+- For an explicit request to analyze again, use only the title, the new question
+  and already confirmed business definitions to establish the new query scope.
+  If the title does not identify the metric or time range, ask one concise
+  clarification. Never guess that the user means the latest cached result.
+- Rebuild and validate SQL under the current quoting human's trusted identity,
+  then execute through the normal dual-model path: internal result Agent analysis
+  and direct host delivery; the outer model receives only a receipt. Do not reuse
+  the original author's identity, executable plan or cached result. A different
+  quoting user must pass their own metadata, table and execution permissions.
+- Explain that this is a new query of current data, not analysis of the old
+  snapshot. Do not claim that a comment was checked against data without querying.
+
 ## Default Data Workflow
 
 Choose the data source before metadata discovery or SQL generation:
@@ -234,8 +254,9 @@ a new plan; do not automatically repeat execution or delivery.
    not read result text, exported files or the protected cache. Missing host
    protection fails closed. Results stay in the original trusted conversation;
    its members can see the delivered contents.
-7. Follow-ups reuse the current caller-bound result through
-   `continue_query_result_for_user`, without another query. Failure or unknown
+7. Unquoted follow-ups reuse the current caller-bound result through
+   `continue_query_result_for_user`, without another query. Explicitly quoted
+   result cards follow the new-query workflow above instead. Failure or unknown
    delivery requires a safe status check, not a replay. Retention metadata is
    not a guarantee of immediate deletion after every crash.
 8. The trusted plugin snapshots only bounded regular, single-link, non-symlink
@@ -272,8 +293,9 @@ The plugin MCP server exposes:
   `final_markdown` and local attachment-path handoff are retired. Never resend
   a delivered result or inspect its body from the orchestration model. Never
   replace the result with a protected result-access or download-entry card.
-- `continue_query_result_for_user`: use for an unambiguous follow-up about the
-  current caller-bound result without querying again. Pass only the user's
+- `continue_query_result_for_user`: use for an unambiguous, unquoted follow-up
+  about the current caller-bound result without querying again. A quoted result
+  card requires a new caller-authorized query as described above. Pass only the user's
   follow-up text and explicit `requested_outputs`. Never invent or pass a
   result id, user identity, app id, or session id. If it returns a fixed
   no-active-result status, treat the request as a new query. If the request is
