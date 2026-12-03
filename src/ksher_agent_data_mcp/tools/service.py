@@ -829,6 +829,11 @@ class DataMcpService:
         )
         result = self._attach_query_plan_run(result, plan_run)
         if result.get("status") != Status.SUCCESS:
+            if result.get("error_code") == "query_result_byte_limit_exceeded":
+                result = {
+                    **result,
+                    "message": "数据库响应超过服务字节容量，未返回部分数据；请缩小时间范围或分批导出。",
+                }
             return result
         version_after, version_provider_error = _observe_source_version(
             self.source_version_provider,
