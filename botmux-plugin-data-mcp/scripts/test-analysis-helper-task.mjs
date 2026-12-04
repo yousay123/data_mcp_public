@@ -22,9 +22,15 @@ const server = createServer(async (req, res) => {
   const input = JSON.parse(raw); calls++;
   const prior = cliKind === 'claude' ? input.messages.findLast(message => message.role === 'tool')
     : input.input.findLast(item => item.type === 'function_call_output');
+  // Execute examples taken from the actual provider request, not from source
+  // text. This proves both CLI paths receive runnable API guidance.
+  const strings = value => typeof value === 'string' ? [value] : value && typeof value === 'object'
+    ? Object.values(value).flatMap(strings) : [];
+  const examples = [...new Set([...strings(input).join('\n').matchAll(/```python\n([\s\S]*?)\n```/g)].map(match => match[1]))];
+  const exampleCode = `from decimal import Decimal\nassert ${examples.length} == 4, 'helper examples missing from provider request'\n${examples.join('\n')}\nassert summary['totals']['amount'] == Decimal('10.00')\nassert summary['groups'][0]['shares_pct']['amount'] == Decimal('25.0000')\nassert figure['path'] or figure['skipped']\nassert '2.50' in text\nassert checks['warnings'] == []\n`;
   const code = fallback
     ? `import json,pathlib\ntry:\n import dm_analysis\n raise AssertionError('expected import failure')\nexcept ModuleNotFoundError:\n d=json.load(open('input.json')); total=sum(int(r['a']) for r in d['rows'])\npathlib.Path('outputs/result.txt').write_text(str(total));pathlib.Path('reply.md').write_text('Ordinary Python fallback completed.')`
-    : `import dm_analysis as dm,json,pathlib,os\nd=json.load(open('input.json'));r=dm.summarize(d['rows'],['a']);assert r['totals']['a']==5\nassert dm.check(d['rows'],totals={'a':'5'})['warnings']==[]\ndm.record_custom('comparison')\nassert os.environ['PYTHONPATH']==str(pathlib.Path(dm.__file__).parent)\ntry:\n (pathlib.Path(dm.__file__).parent/${JSON.stringify(probe)}).write_text('must be denied')\n raise AssertionError('module directory was writable')\nexcept PermissionError:\n pass\npathlib.Path('outputs/result.txt').write_text(str(r['totals']['a']));pathlib.Path('reply.md').write_text('Optional helper completed.')`;
+    : exampleCode + `import dm_analysis as dm,json,pathlib,os\nd=json.load(open('input.json'));r=dm.summarize(d['rows'],['a']);assert r['totals']['a']==5\nassert dm.check(d['rows'],totals={'a':'5'})['warnings']==[]\ndm.record_custom('comparison')\nassert os.environ['PYTHONPATH']==str(pathlib.Path(dm.__file__).parent)\ntry:\n (pathlib.Path(dm.__file__).parent/${JSON.stringify(probe)}).write_text('must be denied')\n raise AssertionError('module directory was writable')\nexcept PermissionError:\n pass\npathlib.Path('outputs/result.txt').write_text(str(r['totals']['a']));pathlib.Path('reply.md').write_text('Optional helper completed.')`;
   const command = `${fallback ? 'PYTHONPATH=/nonexistent-helper-path ' : ''}${quote(runtime.DATA_MCP_RESULT_CLI_PYTHON)} -c ${quote(code)}`;
   if (prior && String(prior.content).startsWith('Tool execution failed:')) toolFailed = true;
   if (cliKind === 'codex') {
@@ -62,14 +68,14 @@ try {
     assert.equal(calls, 2);
     assert.equal(toolFailed, false);
     if (!fallback) {
-      assert.deepEqual(result.audit.analysisHelperUsage.functions, { summarize: 1, check: 1 });
+      assert.deepEqual(result.audit.analysisHelperUsage.functions, { summarize: 2, chart: 1, render_reply: 1, check: 2 });
       assert.deepEqual(result.audit.analysisHelperUsage.customSelfReported, { comparison: 1 });
     } else assert.deepEqual(result.audit.analysisHelperUsage.functions, {});
     assert.equal(existsSync(join(helperRoot, probe)), false);
     assert.equal(process.env.PATH, parentPath);
     assert.equal(process.env.PYTHONPATH, parentPythonPath);
   }
-  console.log(cliKind + ' native task: optional helper import, readonly write rejection, child-only Python path, fixed telemetry and ordinary fallback after import failure passed');
+  console.log(cliKind + ' native task: provider-visible executable examples, optional helper import, readonly write rejection, child-only Python path, fixed telemetry and ordinary fallback after import failure passed');
 } finally {
   // A failed readonly guard may create only this unique disposable probe.
   rmSync(join(helperRoot, probe), { force: true });
