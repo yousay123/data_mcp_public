@@ -2222,7 +2222,9 @@ function toolSchemas() {
       'get_query_delivery_status_for_user',
     ].includes(tool.name));
   }
-  return tools;
+  // Dual raw queries are refused below; do not advertise a tool whose only
+  // response cannot satisfy the host's receipt-only delivery contract.
+  return tools.filter(tool => tool.name !== 'run_query_for_user');
 }
 
 input.on('line', (line) => {

@@ -93,7 +93,7 @@ try{
  const enlarged=start('single',{DATA_MCP_SINGLE_RESULT_MAX_BYTES:'400000'});
  assert.deepEqual(payload(await enlarged.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'})),runResult);await enlarged.close();
  runResult=undefined;
- const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
+ const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(!names.includes('run_query_for_user'));assert(names.includes('export_query_to_excel_file'));assert(names.includes('validate_sql_for_user'));assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
  const before=runs;const denied=await p.call('run_query_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',query_plan_id:'qplan_modes'});assert(JSON.stringify(denied).includes('isolated_delivery_required'));assert.equal(runs,before);assert(!JSON.stringify(denied).includes(row));
  assert.equal(payload(await p.call('inspect_registered_resources_for_user')).error_code,'resource_inspection_channel_unavailable');assert.equal(payload(await p.call('inspect_registered_resources_for_user',{base_id:'foreign'})).error_code,'invalid_resource_inspection_request');assert.equal(runs,before);assert.equal(models,0);await p.close();
@@ -128,6 +128,8 @@ try{
  assert.equal(Object.hasOwn(requests.at(-1),'receipt_only'),false);
  await singleProtected.close();
  const required=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+ const protectedNames=(await required.rpc('tools/list')).result.tools.map(t=>t.name);
+ assert(!protectedNames.includes('run_query_for_user'));assert(protectedNames.includes('deliver_query_result_for_user'));
  assert.deepEqual(payload(await required.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'})),{status:'success',query_plan_id:'qplan_modes'});
  await required.close();
  const invalid=start('invalid');const invalidReply=await invalid.call('data_mcp_identity_probe');assert(JSON.stringify(invalidReply).includes('data_mcp_model_mode_invalid'));await invalid.close();
