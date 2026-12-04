@@ -67,6 +67,28 @@ class Helpers(unittest.TestCase):
         for kwargs in [dict(top_n=0), dict(max_groups=0)]:
             self.assertEqual(dm.summarize(rows, ['a'], group_by='g', **kwargs)['groups'], [])
 
+    def test_top_n_requires_an_explicit_usable_rank_measure(self):
+        rows = [{'g': 'x', 'a': 2}, {'g': 'y', 'a': 3}]
+        for rank in [None, 'missing', 'invalid']:
+            with self.subTest(rank=rank):
+                source = [{**row, 'invalid': 'bad'} for row in rows]
+                result = dm.summarize(source, ['a', 'invalid'], group_by='g', top_n=1, rank_by=rank)
+                self.assertEqual(result['totals']['a'], Decimal(5))
+                self.assertEqual(result['groups'], [])
+                self.assertIn({'feature': 'groups', 'code': 'invalid_group'}, result['skipped'])
+
+    def test_check_continues_after_each_unsupported_column(self):
+        rows = [{'bad': 'bad', 'total': 2, 'share': 40}, {'bad': None, 'total': 3, 'share': 50}]
+        original = deepcopy(rows)
+        result = dm.check(rows, totals={'bad': 1, 'total': 99}, share_columns=['missing', 'share'])
+        self.assertEqual(result['warnings'], [
+            {'code': 'unsupported_input', 'column': 'bad'},
+            {'code': 'total_mismatch', 'column': 'total'},
+            {'code': 'unsupported_input', 'column': 'missing'},
+            {'code': 'share_sum_mismatch', 'column': 'share'},
+        ])
+        self.assertEqual(rows, original)
+
     def test_dates_changes_calendar_and_zero_gaps_are_explicit(self):
         rows = [{'d': day, 'a': n} for day, n in [('2026-11-27', 0), ('2026-11-28', 2), ('2026-11-30', 4)]]
         basic = dm.summarize(rows, ['a'], date_col='d')

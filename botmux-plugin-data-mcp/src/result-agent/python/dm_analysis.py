@@ -280,18 +280,26 @@ def check(rows, totals=None, share_columns=(), expected_rows=None, tolerance='0.
         with localcontext() as context:
             context.prec = 80
             for column, expected in (totals or {}).items():
-                numbers = [_number(row[column]) for row in rows]
-                expected = _number(expected)
-                context.prec = max(context.prec, _precision(numbers + [expected]))
-                actual = sum(numbers, Decimal(0))
-                if abs(actual - expected) > tolerance:
-                    warnings.append({'code': 'total_mismatch', 'column': column})
+                try:
+                    numbers = [_number(row[column]) for row in rows]
+                    expected = _number(expected)
+                    context.prec = max(context.prec, _precision(numbers + [expected]))
+                    actual = sum(numbers, Decimal(0))
+                    if abs(actual - expected) > tolerance:
+                        warnings.append({'code': 'total_mismatch', 'column': column})
+                except (ValueError, TypeError, KeyError, DecimalException):
+                    warnings.append({'code': 'unsupported_input', 'column': column})
+                    _event('skip', 'unsupported_input')
             for column in _columns(share_columns):
-                numbers = [_number(row[column]) for row in rows]
-                context.prec = max(context.prec, _precision(numbers))
-                actual = sum(numbers, Decimal(0))
-                if abs(actual - 100) > tolerance:
-                    warnings.append({'code': 'share_sum_mismatch', 'column': column})
+                try:
+                    numbers = [_number(row[column]) for row in rows]
+                    context.prec = max(context.prec, _precision(numbers))
+                    actual = sum(numbers, Decimal(0))
+                    if abs(actual - 100) > tolerance:
+                        warnings.append({'code': 'share_sum_mismatch', 'column': column})
+                except (ValueError, TypeError, KeyError, DecimalException):
+                    warnings.append({'code': 'unsupported_input', 'column': column})
+                    _event('skip', 'unsupported_input')
     except (ValueError, TypeError, KeyError, AttributeError, DecimalException):
         warnings.append({'code': 'unsupported_input'})
         _event('skip', 'unsupported_input')
