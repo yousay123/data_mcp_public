@@ -242,7 +242,15 @@ a new plan; do not automatically repeat execution or delivery.
    an artifact-function sequence, fixed series count, business template or
    mandatory statistics checklist.
 2. Pass the user's confirmed scope, purpose and requested outputs faithfully in
-   `question` and `requested_outputs`. `analysis_detail` is only a preference for
+   `question` and `requested_outputs`. Forward the actual user goal, confirmed
+   definitions and necessary limitations, not an agent-authored report plan.
+   Do not add fixed sections, table counts, per-group/day narration or
+   function-level method requirements unless the user actually requested them,
+   within the existing output and safety rules. Leave analysis and presentation
+   choices to the result Agent. Keep quality/coverage checks; do not require
+   listing normal internal control fields in the reply. Briefly explain material
+   anomalies or limitations, and provide a fuller quality report when the user
+   explicitly requests it. `analysis_detail` is only a preference for
    response depth. It does not change source rows, reasoning configuration,
    permissions or execution budgets. Chinese requests should use meaningful
    Chinese presentation labels while preserving source field identities.
