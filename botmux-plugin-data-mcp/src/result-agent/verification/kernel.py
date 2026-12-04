@@ -1,0 +1,470 @@
+"""Trusted, task-local quantitative evaluation. No model code, SQL, imports or paths.
+
+The caller supplies an immutable source and a declarative candidate over stdin.
+Expressions are data; this module never evals/execs them. Labels are derived from
+operators and source column names, rather than model-authored metric titles.
+"""
+import datetime
+import decimal
+import json
+import math
+import re
+import sys
+import unicodedata
+from dataclasses import dataclass, field
+from decimal import Decimal, localcontext
+
+POLICY = 'quantitative-v1'
+MAX_NODES = 4096
+MAX_TEXT = 50000
+MAX_CELLS = 50000
+
+class Invalid(ValueError):
+    pass
+
+@dataclass
+class Value:
+    value: object
+    label: str
+    unit: str = ''
+
+@dataclass
+class Table:
+    rows: list
+    labels: dict
+    units: dict
+    scope: str = '本次查询返回范围'
+    numeric: set = field(default_factory=set)
+
+
+def require(ok):
+    if not ok:
+        raise Invalid('unsupported_expression')
+
+
+def number(value):
+    require(not isinstance(value, bool) and isinstance(value, (int, float, str, Decimal)))
+    text = str(value)
+    require(len(text) <= 4096)
+    try:
+        n = Decimal(text)
+    except decimal.InvalidOperation:
+        raise Invalid('non_numeric')
+    require(n.is_finite() and abs(n.adjusted()) <= 2000)
+    return n
+
+
+def clean(value):
+    """Escape all source text before Markdown interpolation, including tokens."""
+    s = str(value).replace('\n', ' ').replace('\r', ' ')
+    for char in '\\`*_{}[]<>|!#':
+        s = s.replace(char, '\\' + char)
+    return s
+
+
+def plain(value):
+    if value is None:
+        return '空值'
+    if isinstance(value, Decimal):
+        # Explicit source precision is retained. Never abbreviate by guessing units.
+        return format(value, 'f')
+    if isinstance(value, bool):
+        return '是' if value else '否'
+    return str(value)
+
+
+def same(a, b):
+    # No coercion of string identifiers (001 vs 1) or dimension types.
+    return type(a) == type(b) and a == b
+
+
+def safe_id(value):
+    require(isinstance(value, str) and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]{0,63}', value))
+    return value
+
+
+class Engine:
+    def __init__(self, envelope):
+        rows = envelope['rows']
+        columns = envelope['manifest']['columns']
+        names = [c if isinstance(c, str) else c['name'] for c in columns]
+        require(len(names) == len(set(names)) and all(isinstance(x, str) for x in names))
+        require(isinstance(rows, list) and all(isinstance(r, dict) for r in rows))
+        # Units are not guessed from aliases, SQL or model claims. Derived counts
+        # have known units; amounts keep the original column's unconfirmed unit.
+        declared = {c['name']: c.get('type','') for c in columns if isinstance(c, dict)}
+        for c in envelope['manifest'].get('context',{}).get('returned_columns',[]):
+            if isinstance(c,dict) and c.get('name') in names: declared[c['name']] = c.get('type','')
+        numeric = {k for k,t in declared.items() if isinstance(t,str) and re.fullmatch(r'(?:Nullable\(|LowCardinality\()*(?:U?Int(?:8|16|32|64|128|256)|Float(?:32|64)|BFloat16|Decimal(?:32|64|128|256)?\([^)]*\)|NUMERIC\([^)]*\)|NUMBER\([^)]*\)|TINYINT|SMALLINT|INT|INTEGER|BIGINT|HUGEINT|REAL|FLOAT|DOUBLE(?: PRECISION)?)\)*',t.strip(),re.I)}
+        self.source = Table([{k: r.get(k) for k in names} for r in rows],
+                            {k: k for k in names}, {k: '原字段单位：' + k for k in names}, numeric=numeric)
+        self.nodes = 0
+
+    def table(self, expr):
+        require(isinstance(expr, dict))
+        self.nodes += 1
+        require(self.nodes <= MAX_NODES)
+        op = expr.get('op')
+        if op == 'source':
+            require(set(expr) == {'op'})
+            return self.source
+        allowed = {'filter': {'op','input','condition'}, 'select': {'op','input','columns'}, 'aggregate': {'op','input','group_by','columns'}, 'sort': {'op','input','by'}, 'limit': {'op','input','count'}}
+        require(op in allowed and set(expr) <= allowed[op])
+        parent = self.table(expr['input'])
+        if op == 'filter':
+            cond = expr['condition']
+            # Predicate is independently applied; its precise meaning is kept
+            # on all resulting facts/tables rather than called "all data".
+            scope = parent.scope + '，筛选：' + self.describe_predicate(cond, parent)
+            return Table([r for r in parent.rows if self.predicate(cond, r, parent)], parent.labels, parent.units, scope, parent.numeric)
+        if op == 'select':
+            definitions = expr['columns']
+            require(isinstance(definitions, dict) and definitions)
+            labels, units = {}, {}
+            rows = []
+            for key, val in definitions.items():
+                safe_id(key)
+                label, unit = self.scalar_metadata(val, parent)
+                labels[key], units[key] = label, unit
+            for row in parent.rows:
+                rows.append({key: self.scalar(val, row, parent).value for key, val in definitions.items()})
+            numeric = {k for k,e in definitions.items() if e.get('op') not in ('weekday','field') or e.get('op')=='field' and e.get('column') in parent.numeric}
+            return Table(rows, labels, units, parent.scope, numeric)
+        if op == 'aggregate':
+            groups = expr.get('group_by', [])
+            definitions = expr['columns']
+            require(isinstance(groups, list) and len(groups) == len(set(groups)))
+            require(all(g in parent.labels for g in groups) and isinstance(definitions, dict) and definitions)
+            require(not set(groups) & set(definitions))
+            buckets = {}
+            for row in parent.rows:
+                key = tuple(('numeric', number(row[g])) if g in parent.numeric and row[g] is not None else ('typed',json.dumps(row[g], ensure_ascii=False, default=plain, sort_keys=True)) for g in groups)
+                buckets.setdefault(key, []).append(row)
+            if not groups and not buckets:
+                buckets[()] = []
+            labels = {g: parent.labels[g] for g in groups}
+            units = {g: parent.units[g] for g in groups}
+            for key, definition in definitions.items():
+                safe_id(key)
+                label, unit = self.aggregate_metadata(definition, parent)
+                labels[key], units[key] = label, unit
+            rows = []
+            for bucket in buckets.values():
+                result = {g: bucket[0][g] for g in groups}
+                for key, definition in definitions.items():
+                    result[key] = self.aggregate(definition, Table(bucket, parent.labels, parent.units, parent.scope, parent.numeric)).value
+                rows.append(result)
+            return Table(rows, labels, units, parent.scope + ('，按 ' + '、'.join(parent.labels[g] for g in groups) + ' 分组' if groups else ''), {k for k in groups if k in parent.numeric} | set(definitions))
+        if op == 'sort':
+            cols = expr['by']
+            require(isinstance(cols, list) and cols)
+            rows = list(parent.rows)
+            for item in reversed(cols):
+                col = item['column']
+                require(set(item) <= {'column','descending','numeric'} and col in parent.labels and type(item.get('descending', False)) is bool and type(item.get('numeric',False)) is bool)
+                # Keep nulls last in either direction; mixed-type dimensions are
+                # unsupported rather than coerced into misleading order.
+                present = [r for r in rows if r[col] is not None]
+                empty = [r for r in rows if r[col] is None]
+                numeric = col in parent.numeric or item.get('numeric') is True
+                rows = sorted(present, key=lambda r: number(r[col]) if numeric else r[col], reverse=item.get('descending', False)) + empty
+            scope=parent.scope+'，排序：'+'、'.join(parent.labels[i['column']]+(' 按数值' if i['column'] in parent.numeric or i.get('numeric') else ' 按原始值')+(' 降序' if i.get('descending') else ' 升序') for i in cols)
+            return Table(rows, parent.labels, parent.units, scope, parent.numeric)
+        if op == 'limit':
+            n = expr['count']
+            require(type(n) is int and 0 < n <= MAX_CELLS)
+            return Table(parent.rows[:n], parent.labels, parent.units, parent.scope + f'，取当前顺序前 {n} 行', parent.numeric)
+        raise Invalid('unsupported_relation')
+
+    def describe_predicate(self, e, table):
+        require(isinstance(e, dict))
+        op = e.get('op')
+        require(set(e) <= ({'op','conditions'} if op in ('and','or') else {'op','column','value','numeric'}))
+        require(type(e.get('numeric', False)) is bool)
+        if op in ('and', 'or'):
+            require(isinstance(e['conditions'], list) and e['conditions'])
+            return '(' + (' 且 ' if op == 'and' else ' 或 ').join(self.describe_predicate(c, table) for c in e['conditions']) + ')'
+        require(op in ('eq', 'ne', 'gt', 'ge', 'lt', 'le', 'is_null', 'not_null'))
+        col = e['column']
+        require(col in table.labels)
+        symbol = {'eq': '=', 'ne': '≠', 'gt': '>', 'ge': '≥', 'lt': '<', 'le': '≤', 'is_null': '为空', 'not_null': '不为空'}[op]
+        if op in ('is_null','not_null'): return table.labels[col]+' '+symbol
+        numeric=col in table.numeric or e.get('numeric') is True
+        literal=plain(e['value']) if numeric else json.dumps(e['value'],ensure_ascii=False,default=plain)
+        return table.labels[col]+' '+symbol+' '+literal+('（按数值）' if numeric else '（按原始类型）')
+
+    def predicate(self, e, row, table):
+        op = e['op']
+        if op in ('and', 'or'):
+            values = [self.predicate(c, row, table) for c in e['conditions']]
+            return all(values) if op == 'and' else any(values)
+        a = row[e['column']]
+        if op == 'is_null': return a is None
+        if op == 'not_null': return a is not None
+        b = e['value']
+        if (e.get('numeric') is True or e['column'] in table.numeric) and a is not None and b is not None:
+            a, b = number(a), number(b)
+        if a is None or b is None: return False
+        if op == 'eq': return same(a, b)
+        if op == 'ne': return not same(a, b)
+        # Numeric comparisons require an explicit numeric predicate. String
+        # comparisons retain lexicographic/ISO-date semantics, not guesswork.
+        if e.get('numeric') is True or e['column'] in table.numeric:
+            a, b = number(a), number(b)
+        require(type(a) == type(b))
+        return {'gt': lambda: a > b, 'ge': lambda: a >= b, 'lt': lambda: a < b, 'le': lambda: a <= b}[op]()
+
+    def aggregate_metadata(self, e, table):
+        op = e['op']
+        require(set(e) <= {'op','column','input','dimensions'})
+        require(op in ('sum', 'count', 'count_distinct', 'min', 'max', 'mean', 'range', 'argmin', 'argmax'))
+        if op == 'count': return '返回行数', '行'
+        col = e['column']
+        require(col in table.labels)
+        label = table.labels[col]
+        names = {'sum': '合计', 'count_distinct': '去重计数', 'min': '最小值', 'max': '最大值', 'mean': '均值', 'range': '取值区间', 'argmin': '最小值及对应维度', 'argmax': '最大值及对应维度'}
+        return label + ' ' + names[op], '个' if op == 'count_distinct' else table.units[col]
+
+    def aggregate(self, e, table):
+        label, unit = self.aggregate_metadata(e, table)
+        op = e['op']
+        if op == 'count': return Value(Decimal(len(table.rows)), label, unit)
+        col = e['column']
+        raw = [r[col] for r in table.rows if r[col] is not None]
+        if op == 'count_distinct':
+            return Value(Decimal(len(set(number(v) if col in table.numeric else json.dumps(v, default=plain, ensure_ascii=False, sort_keys=True) for v in raw))), label, unit)
+        require(raw)  # Empty sum is not silently represented as a known zero.
+        values = [number(v) for v in raw]
+        if op == 'sum': value = sum(values, Decimal(0))
+        elif op == 'mean': value = sum(values, Decimal(0)) / len(values)
+        elif op == 'min': value = min(values)
+        elif op == 'max': value = max(values)
+        elif op == 'range': value = [min(values), max(values)]
+        else:
+            dimensions = e['dimensions']
+            require(isinstance(dimensions, list) and dimensions and all(k in table.labels for k in dimensions))
+            target = min(values) if op == 'argmin' else max(values)
+            matches = [{table.labels[k]: r[k] for k in dimensions} for r in table.rows if r[col] is not None and number(r[col]) == target]
+            value = {'value': target, 'dimensions': matches}
+        if len(raw) != len(table.rows): label += '（忽略空值）'
+        return Value(value, label, unit)
+
+    def scalar_metadata(self, e, table):
+        require(isinstance(e, dict))
+        require(set(e) <= ({'op','column'} if e.get('op') in ('field','weekday') else {'op','left','right'}))
+        if e.get('op') == 'field':
+            col = e['column']
+            require(col in table.labels)
+            return table.labels[col], table.units[col]
+        # A dummy row validates column references without inventing values.
+        if e.get('op') == 'weekday':
+            col = e['column']; require(col in table.labels)
+            return table.labels[col] + ' 星期', ''
+        op = e.get('op')
+        require(op in ('add', 'subtract', 'multiply', 'divide', 'percent'))
+        a, au = self.scalar_metadata(e['left'], table)
+        b, bu = self.scalar_metadata(e['right'], table)
+        return self.binary_metadata(op, a, au, b, bu)
+
+    def binary_metadata(self, op, a, au, b, bu):
+        if op in ('add', 'subtract'): require(au == bu)
+        if op == 'percent': require(au == bu)
+        name = {'add': '加', 'subtract': '减', 'multiply': '乘', 'divide': '除以', 'percent': '占比'}[op]
+        unit = '%' if op == 'percent' else au if op in ('add','subtract') else ('倍' if au == bu else au + ' / ' + bu) if op == 'divide' else au + ' × ' + bu
+        return '(' + a + ' ' + name + ' ' + b + ')', unit
+
+    def binary(self, op, a, b):
+        label, unit = self.binary_metadata(op, a.label, a.unit, b.label, b.unit)
+        x, y = number(a.value), number(b.value)
+        if op in ('divide', 'percent'): require(y != 0)
+        value = {'add': lambda: x+y, 'subtract': lambda: x-y, 'multiply': lambda: x*y, 'divide': lambda: x/y, 'percent': lambda: x/y*100}[op]()
+        return Value(value, label, unit)
+
+    def scalar(self, e, row, table):
+        if e['op'] == 'field':
+            col = e['column']; require(col in table.labels)
+            return Value(row[col], table.labels[col], table.units[col])
+        if e['op'] == 'weekday':
+            col = e['column']; require(col in table.labels)
+            day = datetime.date.fromisoformat(row[col])
+            return Value('星期' + '一二三四五六日'[day.weekday()], table.labels[col] + ' 星期')
+        return self.binary(e['op'], self.scalar(e['left'], row, table), self.scalar(e['right'], row, table))
+
+    def fact(self, e):
+        require(isinstance(e, dict))
+        op = e.get('op')
+        if op in ('add', 'subtract', 'multiply', 'divide', 'percent'):
+            require(set(e) == {'op','left','right'})
+            return self.binary(op, self.fact(e['left']), self.fact(e['right']))
+        table = self.table(e['input'])
+        val = self.aggregate(e, table)
+        return Value(val.value, table.scope + '：' + val.label, val.unit)
+
+
+def display(val, formatting=None):
+    formatting = formatting or {}
+    require(set(formatting) <= {'places', 'scale'})
+    places = formatting.get('places')
+    scale = formatting.get('scale', 'raw')
+    require(scale in ('raw', 'K', 'M', '万', '亿'))
+    require(places is None or type(places) is int and 0 <= places <= 12)
+    n = number(val)
+    if scale != 'raw': n /= {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}[scale]
+    if places is not None: n = n.quantize(Decimal(1).scaleb(-places), rounding=decimal.ROUND_HALF_UP)
+    return format(n, 'f') + (scale if scale != 'raw' else '')
+
+
+def render_fact(value, formatting):
+    v = value.value
+    if isinstance(v, dict):
+        dims = '；'.join('、'.join(clean(k) + '=' + clean(plain(x)) for k, x in r.items()) for r in v['dimensions'])
+        rendered = display(v['value'], formatting) + ('（并列：' if len(v['dimensions']) > 1 else '（') + dims + '）'
+    elif isinstance(v, list): rendered = ' ～ '.join(display(x, formatting) for x in v)
+    else: rendered = display(v, formatting)
+    return clean(value.label) + '：' + rendered + (' ' + clean(value.unit) if value.unit and not value.unit.startswith('原字段单位：') else '')
+
+
+def render_table(table, columns=None, formatting=None):
+    columns = columns or list(table.labels)
+    require(isinstance(columns, list) and columns and len(columns) == len(set(columns)) and all(c in table.labels for c in columns))
+    require(len(table.rows) * len(columns) <= MAX_CELLS)
+    formatting = formatting or {}
+    require(set(formatting) <= set(columns) and set(formatting) <= table.numeric)
+    def cell(v, col):
+        if v is None: return '空值'
+        # Only explicitly formatted numeric columns are parsed. Identifiers
+        # remain strings (including leading zeroes and very long integers).
+        return clean(display(v, formatting[col])) if col in formatting else clean(plain(v))
+    headers = [table.labels[k] + ('（' + table.units[k] + '）' if table.units[k] and not table.units[k].startswith('原字段单位：') else '') for k in columns]
+    lines = ['> ' + clean(table.scope), '| ' + ' | '.join(clean(h) for h in headers) + ' |', '| ' + ' | '.join('---' for _ in columns) + ' |']
+    lines += ['| ' + ' | '.join(cell(row[c], c) for c in columns) + ' |' for row in table.rows]
+    return '\n'.join(lines)
+
+
+# No claim that a lexical filter understands all free prose. It prevents
+# handwritten numerals and common quantitative qualifiers outside owned facts.
+NUMERIC = re.compile(r'[\d]|(?:[〇零一二三四五六七八九十百千万亿两]+(?:点[〇零一二三四五六七八九]+)?)\s*(?:%|％|倍|笔|元|天|日|月|年|个|家|项|成|万|亿)|(?<![\u4e00-\u9fff])[〇零一二三四五六七八九十百千万亿两]+(?=$|[\s，。；、:：])|\b(?:nan|inf(?:inity)?|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand|million|billion|double|triple|twice|half|quarter|(?:two|three|four|five|six|seven|eight|nine|ten)fold)\b', re.I)
+QUANTIFIER = re.compile(r'最高|最低|最大|最小|每天|每日|全部|全量|仅有|只有|翻倍|倍数|占比|环比|同比|区间|百分|top\s*\d|\b(?:maximum|minimum|percent|daily|every|only)\b', re.I)
+TOKEN = re.compile(r'\{\{(fact|table|chart):([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}')
+
+
+def evaluate(envelope, candidate, partial=False, resource_urls=()):
+    require(isinstance(candidate, dict) and candidate.get('schema_version') == 1)
+    require(set(candidate) <= {'schema_version', 'markdown', 'facts', 'tables', 'charts'})
+    text = candidate.get('markdown')
+    require(isinstance(text, str) and len(text) <= MAX_TEXT)
+    engine = Engine(envelope)
+    values, errors, tables, charts = {}, [], {}, []
+    for kind, definitions in [('fact', candidate.get('facts', {})), ('table', candidate.get('tables', {})), ('chart', candidate.get('charts', {}))]:
+        require(isinstance(definitions, dict) and len(definitions) <= 128)
+        for key, definition in definitions.items():
+            safe_id(key)
+            try:
+                require(isinstance(definition, dict))
+                if kind == 'fact':
+                    require(set(definition) <= {'expression', 'format'})
+                    values[(kind, key)] = render_fact(engine.fact(definition['expression']), definition.get('format', {}))
+                else:
+                    allowed = {'expression', 'columns', 'format'} if kind == 'table' else {'expression', 'x', 'series'}
+                    require(set(definition) <= allowed)
+                    table = engine.table(definition['expression'])
+                    if kind == 'table': values[(kind, key)] = render_table(table, definition.get('columns'), definition.get('format'))
+                    else:
+                        # The trusted caller renders these validated bindings;
+                        # model-written titles, axis units and labels aren't used.
+                        x = definition['x']; require(x in table.labels)
+                        series = definition['series']; require(isinstance(series, list) and series)
+                        units = set()
+                        for s in series:
+                            require(set(s) <= {'column', 'kind'} and s['column'] in table.labels and s['kind'] in ('line', 'bar'))
+                            col = s['column']; units.add(table.units[col])
+                            require(all(r[col] is None or math.isfinite(float(number(r[col]))) for r in table.rows))
+                        # Different units may not share an axis. Generic series
+                        # grouping determines axes; unknown units use separate axes.
+                        charts.append({'id': key, 'scope': table.scope, 'labels': table.labels, 'units': table.units, 'rows': table.rows, 'x': x, 'series': series})
+                        values[(kind, key)] = '{{verified_chart:' + key + '}}'
+            except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError):
+                errors.append({'kind': kind, 'id': key, 'code': 'unsupported_or_invalid_definition'})
+    rest = TOKEN.sub('', text)
+    for resource in resource_urls:
+        require(isinstance(resource,str))
+        rest=rest.replace(resource,'host_resource')
+    normalized = unicodedata.normalize('NFKC', rest)
+    if NUMERIC.search(normalized) or QUANTIFIER.search(normalized) or '{{' in rest or '}}' in rest or '```' in rest or re.search(r'^\s*\||!\s*\[|<\s*(?:img|table)\b', rest, re.M | re.I):
+        errors.append({'kind': 'narrative', 'code': 'unbound_quantitative_text'})
+    missing = [m.group(0) for m in TOKEN.finditer(text) if (m[1], m[2]) not in values]
+    if missing: errors.append({'kind': 'narrative', 'code': 'missing_reference'})
+    if errors and not partial:
+        return {'status': 'repair', 'errors': errors, 'policy': POLICY}
+    if errors:
+        # Salvage only independent program-owned fragments. Never salvage
+        # model prose whose unbound scope/quantitative meaning was rejected.
+        require(values)
+        rendered = '\n\n'.join(values.values()) + '\n\n部分定量内容未能核验，已省略；本次仅交付已完成的部分。'
+    else:
+        rendered = TOKEN.sub(lambda m: values[(m[1], m[2])], text)
+    require(len(rendered) <= MAX_TEXT)
+    status='partial' if errors else 'verified' if values else 'not_applicable'
+    if not values and not errors: rendered += '\n\n本次未提供需要程序复算的数值片段；自由解释不属于程序认证范围。'
+    return {'status': status, 'markdown': rendered, 'charts': charts,
+            'policy': POLICY, 'fact_count': sum(k[0] == 'fact' for k in values),
+            'table_count': sum(k[0] == 'table' for k in values), 'errors': errors}
+
+
+def inspect_images(attachments):
+    import base64
+    import io
+    import warnings
+    require(isinstance(attachments,list) and len(attachments)<=6)
+    if not attachments: return []
+    try:
+        from PIL import Image
+    except ImportError:
+        return []
+    accepted=[]
+    for i,item in enumerate(attachments):
+        try:
+            data=base64.b64decode(item['data'],validate=True)
+            require(len(data)<=8*1024*1024)
+            with warnings.catch_warnings():
+                warnings.simplefilter('error')
+                with Image.open(io.BytesIO(data)) as image:
+                    require(image.format in ('PNG','JPEG','GIF','WEBP'))
+                    image.verify()
+            accepted.append(i)
+        except (OSError,ValueError,KeyError,Invalid,Warning,SyntaxError,Image.DecompressionBombError):
+            pass
+    return accepted
+
+
+def main():
+    request = json.load(sys.stdin, parse_float=Decimal)
+    # Bound Decimal context to input precision, not the process default (28).
+    digits = len(json.dumps(request, default=plain, ensure_ascii=False))
+    with localcontext() as ctx:
+        ctx.prec = max(80, min(digits + 32, 100000))
+        result = evaluate(request['envelope'], request['candidate'], request.get('partial') is True, request.get('resource_urls',[]))
+    if result['status'] in ('verified', 'partial', 'not_applicable'):
+        from charts import render
+        rendered_charts = []
+        for chart in result['charts']:
+            try:
+                rendered_charts.append({'id':chart['id'],'caption':clean(chart['scope']),'image_base64':render(chart)})
+            except (ImportError,OSError,ValueError,RuntimeError):
+                result['errors'].append({'kind':'chart','id':chart['id'],'code':'chart_render_unavailable'})
+                if not request.get('partial'):
+                    result={'status':'repair','errors':result['errors'],'policy':POLICY}
+                    break
+                result['status']='partial'
+                result['markdown']=result['markdown'].replace('{{verified_chart:'+chart['id']+'}}','图表未能完成程序渲染；已保留可核验的内容。')
+        if result['status'] in ('verified','partial','not_applicable'):
+            result['image_attachments'] = inspect_images(request.get('attachments', []))
+            # No rows or expression plans leave the protected subprocess.
+            result['charts'] = rendered_charts
+    print(json.dumps(result, default=plain, ensure_ascii=False, allow_nan=False))
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError, RecursionError):
+        print(json.dumps({'status': 'repair', 'errors': [{'kind': 'candidate', 'code': 'invalid_candidate'}], 'policy': POLICY}))

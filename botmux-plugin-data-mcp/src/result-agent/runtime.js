@@ -1,5 +1,5 @@
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { analyzeChunks, chunkConfig } from './chunk-analysis.js';
@@ -450,7 +450,18 @@ export async function runInternalResultAgent(options) {
         deadlineMs: config.deadlineMs, onTestExceptionUsed: options.onTestExceptionUsed });
       const limit = validatePreparedModelCapacity(capacity, config);
       nativeAudit.tokenBudgetStatus='checked';
-      const run=extra=>runNativeResultTask({...options,...extra,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative});
+      const run=async extra=>{
+        const taskOptions={...options,...extra,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative};
+        try { return await runNativeResultTask(taskOptions); }
+        catch(error) {
+          if (!options.numericVerification || error.message!=='result_agent_numeric_validation_failed'
+            || error.resultAgentAudit?.hostToolEffectsPossible) throw error;
+          requireTime(config);
+          const repaired=await runNativeResultTask({...taskOptions,taskId:randomUUID(),numericRepair:{candidate:error.numericCandidate,codes:error.numericFeedback},deferCleanup:false});
+          repaired.audit=combinedModelTrace(error.resultAgentAudit||{},repaired.audit);
+          return repaired;
+        }
+      };
       let result;
       try{result=await run({});}
       catch(first){

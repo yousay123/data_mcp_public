@@ -1,0 +1,59 @@
+import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { quantitativePolicyEnabled, verifyQuantitativeCandidate, assertQuantitativeSeal, appendQuantitativeStorageNotice } from '../src/result-agent/quantitative-verification.js';
+import { userFailureMarkdown } from '../src/mcp/user-failure-delivery.js';
+if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required');
+const root=mkdtempSync(join(tmpdir(),'numeric-boundary-'));
+const envelope={manifest:{columns:[{name:'a'}]},rows:[{a:'0.10'},{a:'0.20'}]};
+const base={schema_version:1,markdown:'结果如下。 {{fact:t}}',facts:{t:{expression:{op:'sum',column:'a',input:{op:'source'}}}}};
+const args={envelope,source:Buffer.from(JSON.stringify(envelope)),files:[],outbound:root,taskId:randomUUID(),python:process.env.DATA_MCP_TEST_PYTHON||'python3',deadlineMs:Date.now()+30000};
+try {
+ const config={value:name=>name==='DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID'?'cli_test':undefined};
+ assert.equal(quantitativePolicyEnabled({protectedResult:true,appId:'cli_test',runtimeConfig:config}),true);
+ for(const args of [{protectedResult:false,appId:'cli_test'},{protectedResult:true,appId:'cli_other'},{protectedResult:true,appId:undefined}])
+  assert.equal(quantitativePolicyEnabled({...args,runtimeConfig:config}),false);
+ assert.equal(quantitativePolicyEnabled({protectedResult:true,appId:'cli_test',runtimeConfig:{value:()=>undefined}}),false);
+ const good=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base)});
+ assert(good.markdown.includes('0.30'));assertQuantitativeSeal(good);
+ appendQuantitativeStorageNotice(good);assertQuantitativeSeal(good);
+ assert.throws(()=>assertQuantitativeSeal({...good,markdown:good.markdown+'999'}),/numeric_seal_changed/);
+ const wrong={...base,markdown:'只有 999 '+base.markdown};
+ await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)}),/numeric_validation_failed/);
+ const partial=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong),partial:true});
+ assert(partial.markdown.includes('0.30'));assert(!partial.markdown.includes('999'));assert.equal(partial.quantitativeSeal.status,'partial');
+ await assert.rejects(verifyQuantitativeCandidate({...args,candidate:'{}',partial:true}),/numeric_validation_failed/);
+ const controller=new AbortController();controller.abort();
+ await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),signal:controller.signal}),/timeout/);
+ await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),deadlineMs:Date.now()-1}),/timeout/);
+ const unreferenced=await verifyQuantitativeCandidate({...args,envelope:{manifest:{columns:[{name:'a',type:'Int64'}]},rows:[{a:1},{a:2}]},candidate:JSON.stringify({...base,charts:{unused:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}})});
+ assert(unreferenced.markdown.includes('本次查询返回范围'));assert(unreferenced.markdown.includes('verified-unused.png'));
+ const fake=join(root,'slow-python');
+ writeFileSync(fake,`#!/bin/sh\nexec '${args.python.replaceAll("'","'\\''")}' -c 'import time;time.sleep(30)'\n`,{mode:0o700});
+ const runningAbort=new AbortController();
+ const delayed=verifyQuantitativeCandidate({...args,python:fake,candidate:JSON.stringify(base),signal:runningAbort.signal});
+ setTimeout(()=>runningAbort.abort(),60);
+ await assert.rejects(delayed,/numeric_verifier_failed|timeout/);
+ const file=join(root,'file.txt');writeFileSync(file,'source bytes');
+ const output=await verifyQuantitativeCandidate({...args,files:[{path:file,filename:'custom.txt',type:'document'}],candidate:JSON.stringify(base)});
+ assert(output.markdown.includes('自由附件尚未接入程序核验'));assertQuantitativeSeal(output);assert.equal(output.files.length,0);assert.equal(output.discardedFiles.length,1);
+ const disguised=await verifyQuantitativeCandidate({...args,files:[{path:file,filename:'fake.png',type:'chart'}],candidate:JSON.stringify(base)});assert.equal(disguised.files.length,0);
+ // Pause the real verifier subprocess while its immutable request is queued.
+ // Replacing the source pathname must not re-bless different bytes as an image.
+ const race=mkdtempSync(join(root,'race-')), image=join(race,'custom.png'), mark=join(race,'started'), release=join(race,'release');
+ execFileSync(args.python,['-c','from PIL import Image;import sys;Image.new("RGB",(2,2),"white").save(sys.argv[1])',image]);
+ const wrapper=join(race,'delayed-python');
+ writeFileSync(wrapper,`#!/usr/bin/env python3\nimport pathlib,time,os,sys\npathlib.Path(${JSON.stringify(mark)}).write_text('started')\nwhile not pathlib.Path(${JSON.stringify(release)}).exists():time.sleep(.01)\nos.execvp(${JSON.stringify(args.python)},[${JSON.stringify(args.python)}]+sys.argv[1:])\n`,{mode:0o700});
+ const withChart={...base,charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
+ const pending=verifyQuantitativeCandidate({...args,candidate:JSON.stringify(withChart),outbound:race,python:wrapper,files:[{path:image,filename:'custom.png',type:'chart'}]});
+ for(let i=0;i<150&&!existsSync(mark);i++)await new Promise(r=>setTimeout(r,20));
+ assert(existsSync(mark));writeFileSync(image,'not an image: amount=999999');writeFileSync(release,'go');
+ await assert.rejects(pending,/numeric_artifact_changed/);
+ assert(!readdirSync(race).some(name=>name.startsWith('result-agent-')),'late seal failure must clean generated chart');
+ const failure=userFailureMarkdown({error_code:'result_agent_numeric_validation_failed'});
+ assert(failure.includes('numeric_verification'));assert(!failure.includes('已完成核验'));
+ console.log('numeric boundary: app/protection opt-in, independent Decimal, bounded partial/failure, deadline/cancel, trusted notice and file/body mutation passed');
+} finally {rmSync(root,{recursive:true,force:true});}

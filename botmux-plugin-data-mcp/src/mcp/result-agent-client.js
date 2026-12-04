@@ -62,6 +62,7 @@ export async function runIsolatedResultAgent(options) {
     parentPid:process.pid,
     deadlineMs: startedAt+timeoutMs-Math.min(500,timeoutMs/10),
     modelCapacity: options.modelCapacity,
+    numericVerification: options.numericVerification === true,
     hostToolAvailable: typeof options.executeHostTool === 'function',
     trustedResourceUrls: options.trustedResourceUrls,
     result: options.result,

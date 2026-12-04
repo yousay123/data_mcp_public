@@ -30,6 +30,7 @@ input.on('line', async line => {
     const result = await runInternalResultAgent({
       parentPid:process.channel?request.parentPid:undefined,deadlineMs: request.deadlineMs,
       taskId:request.taskId,
+      numericVerification: request.numericVerification === true,
       trustedResourceUrls: request.trustedResourceUrls,
       modelCapacity:request.modelCapacity,
       executeHostTool: request.hostToolAvailable && process.connected ? async invocation => {
