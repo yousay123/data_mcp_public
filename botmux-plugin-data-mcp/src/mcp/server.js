@@ -747,6 +747,7 @@ function resultAgentAuditDetail(trace, result) {
     modelBudgetReductions: detail.modelBudgetReductions,
     latencyMs: detail.latencyMs,
     ...safeNativeTiming(detail),
+    analysisHelperUsage: detail.analysisHelperUsage,
     httpStatus: detail.httpStatus,
     modelAttemptCount: detail.modelAttemptCount,
     modelRetriesUsed: detail.modelRetriesUsed,

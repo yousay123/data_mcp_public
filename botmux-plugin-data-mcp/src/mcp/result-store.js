@@ -1,3 +1,4 @@
+import { safeAnalysisHelperUsage } from '../result-agent/analysis-helper-usage.js';
 import {safeStorageOutcome} from './storage-outcome.js';
 import { nativeTimingAudit } from '../result-agent/native-timing.js';
 import {encodeProtectedJson,encodeProtectedJsonAsync,decodeProtectedJson} from '../result-agent/protected-payload.js';
@@ -481,6 +482,7 @@ export class ResultStore {
         safeDetail[target] = detail[source];
       }
     }
+    if (detail?.analysisHelperUsage !== undefined) safeDetail.analysis_helper_usage = safeAnalysisHelperUsage(detail.analysisHelperUsage);
     if (typeof detail?.modelEnableThinking === 'boolean') safeDetail.model_enable_thinking = detail.modelEnableThinking;
     if (Number.isFinite(detail?.modelTemperature) && detail.modelTemperature >= 0 && detail.modelTemperature <= 2) {
       safeDetail.model_temperature = detail.modelTemperature;

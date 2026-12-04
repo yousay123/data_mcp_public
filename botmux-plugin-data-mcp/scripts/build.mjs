@@ -165,6 +165,9 @@ await Promise.all([
 for (const surface of ['cli', 'mcp', 'service', 'dashboard']) {
   copyStaticFiles(join(sourceRoot, surface), join(outputRoot, surface));
 }
+// Ship exactly the optional source module, never a task artifact or __pycache__.
+mkdirSync(join(outputRoot, 'result-agent', 'python'), { recursive: true });
+cpSync(join(sourceRoot, 'result-agent', 'python', 'dm_analysis.py'), join(outputRoot, 'result-agent', 'python', 'dm_analysis.py'));
 copyStaticFiles(join(repoRoot, 'skills'), join(outputRoot, 'skills'));
 await generateCliCommandIndex();
 await generateMcpIndex();
