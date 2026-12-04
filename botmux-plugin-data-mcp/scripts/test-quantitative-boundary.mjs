@@ -1,3 +1,4 @@
+import { quantitativeTestPython } from './quantitative-test-python.mjs';
 import { createQuantitativeTaskRunner } from '../src/result-agent/verification-repair.js';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -11,7 +12,7 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const root=mkdtempSync(join(tmpdir(),'numeric-boundary-'));
 const envelope={manifest:{columns:[{name:'a'}]},rows:[{a:'0.10'},{a:'0.20'}]};
 const base={schema_version:1,markdown:'结果如下。 {{fact:t}}',facts:{t:{expression:{op:'sum',column:'a',input:{op:'source'}}}}};
-const args={envelope,source:Buffer.from(JSON.stringify(envelope)),files:[],outbound:root,taskId:randomUUID(),python:process.env.DATA_MCP_TEST_PYTHON||'python3',deadlineMs:Date.now()+30000};
+const args={envelope,source:Buffer.from(JSON.stringify(envelope)),files:[],outbound:root,taskId:randomUUID(),python:quantitativeTestPython(),deadlineMs:Date.now()+30000};
 try {
  const config={value:name=>name==='DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID'?'cli_test':undefined};
  assert.equal(quantitativePolicyEnabled({protectedResult:true,appId:'cli_test',runtimeConfig:config}),true);
@@ -32,6 +33,12 @@ try {
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),deadlineMs:Date.now()-1}),/timeout/);
  const unreferenced=await verifyQuantitativeCandidate({...args,envelope:{manifest:{columns:[{name:'a',type:'Int64'}]},rows:[{a:1},{a:2}]},candidate:JSON.stringify({...base,charts:{unused:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}})});
  assert(unreferenced.markdown.includes('本次查询返回范围'));assert(unreferenced.markdown.includes('verified-unused.png'));
+ const incompleteEnvelope={...envelope,manifest:{...envelope.manifest,truncated:true}};
+ const incomplete=await verifyQuantitativeCandidate({...args,envelope:incompleteEnvelope,candidate:JSON.stringify({...base,markdown:'观察如下。{{table:t}}{{chart:c}}',tables:{t:{expression:{op:'source'}}},charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}})});
+ assert.equal(incomplete.quantitativeSeal.status,'partial');assert(incomplete.markdown.includes('结果不完整'));assert(!incomplete.markdown.includes('已核验数据图'));
+ assert(incomplete.markdown.includes('观察如下。\n\n> '));assert(/\n\n!\[结果不完整的数据图\]/.test(incomplete.markdown));assertQuantitativeSeal(incomplete);
+ const qualitative=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify({schema_version:1,markdown:'这是需要进一步解释的现象。1月范围尚待确认。请核实口径。'}),partial:true});
+ assert.equal(qualitative.quantitativeSeal.status,'partial');assert(qualitative.markdown.includes('这是需要进一步解释的现象'));assert(!qualitative.markdown.includes('1月'));assertQuantitativeSeal(qualitative);
  const fake=join(root,'slow-python');
  writeFileSync(fake,`#!/bin/sh\nexec '${args.python.replaceAll("'","'\\''")}' -c 'import time;time.sleep(30)'\n`,{mode:0o700});
  const runningAbort=new AbortController();

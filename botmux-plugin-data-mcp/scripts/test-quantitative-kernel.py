@@ -26,6 +26,117 @@ def doc(**more):
 
 class Kernel(unittest.TestCase):
     def setUp(self): self.e = Engine(envelope)
+    def test_incomplete_source_never_certifies_facts_tables_or_chart_scope(self):
+        import copy
+        c = doc()
+        c['tables'] = {'rows': {'expression': SOURCE}}
+        c['charts'] = {'trend': {'expression': SOURCE, 'x': 'day', 'series': [{'column': 'amount', 'kind': 'line'}]}}
+        c['markdown'] += '{{table:rows}}{{chart:trend}}'
+        for flags in [{'truncated': True}, {'truncation_uncertain': True}, {'user_limit_reached': True},
+                      {'rows_before_limit_at_least': len(rows)+1}, {'row_count': len(rows)+1}]:
+            source = copy.deepcopy(envelope); source['manifest'].update(flags)
+            result = evaluate(source, c)
+            self.assertEqual(result['status'], 'partial', flags)
+            self.assertFalse(result['source_complete'])
+            self.assertIn('结果不完整', result['markdown'])
+            self.assertIn('结果不完整', result['charts'][0]['scope'])
+            self.assertIn('结果不完整', Engine(source).fact(aggregate('sum')).label)
+            self.assertIn('结果不完整', render_table(Engine(source).source))
+        complete = evaluate(envelope, c)
+        self.assertEqual(complete['status'], 'verified')
+        self.assertTrue(complete['source_complete'])
+
+    def test_filter_type_mismatch_is_invalid_even_for_empty_or_derived_rows(self):
+        for data in [[{'id': '100'}], []]:
+            source = {'manifest': {'columns': [{'name': 'id', 'type': 'Nullable(String)'}]}, 'rows': data}
+            for literal in [100, Decimal('100'), True, None, []]:
+                for parent in [SOURCE, {'op': 'limit', 'input': SOURCE, 'count': 1},
+                               {'op': 'select', 'input': SOURCE, 'columns': {'id': {'op': 'field', 'column': 'id'}}}]:
+                    relation = {'op': 'filter', 'input': parent, 'condition': {'op': 'eq', 'column': 'id', 'value': literal}}
+                    candidate = {'schema_version': 1, 'markdown': '{{fact:n}}', 'facts': {'n': {'expression': {'op': 'count', 'input': relation}}}}
+                    self.assertEqual(evaluate(source, candidate)['status'], 'repair', (data, literal))
+            valid = {'op': 'filter', 'input': SOURCE, 'condition': {'op': 'eq', 'column': 'id', 'value': '100'}}
+            self.assertEqual(Engine(source).fact({'op': 'count', 'input': valid}).value, len(data))
+        source = {'manifest': {'columns': [{'name': 'id', 'type': 'String'}]}, 'rows': [{'id': '100'}]}
+        nested = {'op': 'filter', 'input': SOURCE, 'condition': {'op': 'or', 'conditions': [
+            {'op': 'eq', 'column': 'id', 'value': '100'}, {'op': 'eq', 'column': 'id', 'value': 200}]}}
+        with self.assertRaises(Invalid): Engine(source).table(nested)
+        with self.assertRaises(Invalid): Engine(source).table({'op': 'filter', 'input': SOURCE, 'condition': {'op': 'eq', 'column': 'id', 'value': 100, 'numeric': True}})
+
+    def test_blocks_are_separated_from_surrounding_prose_and_each_other(self):
+        candidate = {'schema_version': 1, 'markdown': '查看结果。{{table:t}}继续说明。{{chart:c}}结束。',
+                     'tables': {'t': {'expression': SOURCE}},
+                     'charts': {'c': {'expression': SOURCE, 'x': 'day', 'series': [{'column': 'amount', 'kind': 'bar'}]}}}
+        result = evaluate(envelope, candidate)
+        self.assertEqual(result['status'], 'verified')
+        self.assertIn('查看结果。\n\n> ', result['markdown'])
+        self.assertIn('本次查询返回范围\n\n| ', result['markdown'])
+        self.assertIn('\n\n继续说明。\n\n{{verified_chart:c}}\n\n结束。', result['markdown'])
+
+    def test_partial_keeps_safe_summary_and_drops_only_invalid_sentences(self):
+        candidate = doc()
+        candidate['markdown'] = '渠道结构值得关注。错误的范围是 999。请结合口径理解。{{fact:peak}}'
+        result = evaluate(envelope, candidate, True)
+        self.assertEqual(result['status'], 'partial')
+        self.assertIn('渠道结构值得关注。', result['markdown'])
+        self.assertIn('请结合口径理解。', result['markdown'])
+        self.assertNotIn('999', result['markdown'])
+        self.assertEqual(result['markdown'].count('264.00'), 1)
+
+    def test_qualitative_partial_without_facts_does_not_become_failure(self):
+        candidate = {'schema_version': 1, 'markdown': '可能与结算节奏有关。1月范围待确认。请先核实口径。'}
+        result = evaluate(envelope, candidate, True)
+        self.assertEqual(result['status'], 'partial')
+        self.assertIn('可能与结算节奏有关。', result['markdown'])
+        self.assertIn('请先核实口径。', result['markdown'])
+        self.assertNotIn('1月', result['markdown'])
+        self.assertEqual(result['fact_count'], 0)
+        for text in ['999。', '999。!']:
+            with self.assertRaises(Invalid): evaluate(envelope, {'schema_version': 1, 'markdown': text}, True)
+
+    def test_partial_does_not_split_links_images_or_fences(self):
+        trusted = 'https://example.test/resource123?version=456'
+        candidate = doc()
+        candidate['markdown'] = ('安全的摘要。错误999。参考 [打开](' + trusted + ')。'
+            '外链 [打开](https://outside.invalid/path?note=ok)。'
+            '![手绘](custom.png) 错误999。\n\n```text\n前言。错误999。尾注。\n```\n\n{{fact:peak}}')
+        result = evaluate(envelope, candidate, True, resource_urls=[trusted])
+        self.assertIn('安全的摘要。', result['markdown'])
+        self.assertIn('[打开](' + trusted + ')', result['markdown'])
+        self.assertIn('264.00', result['markdown'])
+        for forbidden in ['outside.invalid', 'custom.png', '999', '```', '\n!\n', '前言。', '尾注。']:
+            self.assertNotIn(forbidden, result['markdown'])
+        for unsafe in ['[链接](https://outside.invalid/path?note=ok)', '<script>说明</script>', 'javascript:alert(x)', 'file:///tmp/file']:
+            with self.subTest(unsafe=unsafe):
+                c = doc(); c['markdown'] = '安全的摘要。' + unsafe + '。{{fact:peak}}'
+                self.assertEqual(evaluate(envelope, c)['status'], 'repair')
+                salvaged = evaluate(envelope, c, True)
+                self.assertIn('安全的摘要。', salvaged['markdown'])
+                self.assertNotIn(unsafe, salvaged['markdown'])
+
+    def test_trusted_url_is_exact_not_a_prefix_grant(self):
+        trusted = 'https://example.test/resource'
+        for changed in [trusted + '?extra=yes', trusted + '/different', trusted + 'suffix']:
+            candidate = doc(); candidate['markdown'] = '安全的摘要。链接 [打开](' + changed + ')。{{fact:peak}}'
+            self.assertEqual(evaluate(envelope, candidate, resource_urls=[trusted])['status'], 'repair')
+            result = evaluate(envelope, candidate, True, resource_urls=[trusted])
+            self.assertIn('安全的摘要。', result['markdown'])
+            self.assertIn('264.00', result['markdown'])
+            self.assertNotIn(changed, result['markdown'])
+
+    def test_unclosed_inline_nodes_do_not_swallow_safe_paragraphs(self):
+        for broken in ['坏引用 [打开](https://outside.invalid/path?x=999', '![图](custom.png']:
+            result = evaluate(envelope, {'schema_version': 1, 'markdown': broken + '\n\n后续仍可核对口径。'}, True)
+            self.assertEqual(result['status'], 'partial')
+            self.assertIn('后续仍可核对口径。', result['markdown'])
+            self.assertNotIn(broken, result['markdown'])
+
+    def test_partial_missing_reference_does_not_drop_other_paragraphs(self):
+        result = evaluate(envelope, {'schema_version': 1, 'markdown': '请按确认的口径理解。\n\n无法计算{{fact:missing}}。\n\n后续可补充背景。'}, True)
+        self.assertIn('请按确认的口径理解。', result['markdown'])
+        self.assertIn('后续可补充背景。', result['markdown'])
+        self.assertNotIn('{{fact:missing}}', result['markdown'])
+
     def test_extreme_labels_and_ratio_are_bound_to_the_actual_metric(self):
         a = self.e.fact(aggregate('argmin', dimensions=['day']))
         self.assertEqual(a.value['dimensions'], [{'day':'2001-01-02'}])

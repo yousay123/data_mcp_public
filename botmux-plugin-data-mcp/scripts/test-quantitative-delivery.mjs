@@ -1,3 +1,4 @@
+import { quantitativeTestPython } from './quantitative-test-python.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -26,8 +27,9 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(mode==='repair'&&calls===1||mode==='partial')candidate.markdown='错误数字 999 '+candidate.markdown;
- if(mode==='fail'){candidate.facts={};candidate.tables={};}
+ if(mode==='repair'&&calls===1||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
+ if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='999。';}
+ if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
  res.end(JSON.stringify({markdown:JSON.stringify(candidate)}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
@@ -35,7 +37,7 @@ writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/
  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${port}/tokenize`,
  'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1','DATA_MCP_RESULT_MODEL=synthetic',
  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${port}/controller`)}`,
- `DATA_MCP_RESULT_CLI_PYTHON=${process.env.DATA_MCP_TEST_PYTHON||'python3'}`,
+ `DATA_MCP_RESULT_CLI_PYTHON=${quantitativeTestPython()}`,
  'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef'].join('\n'),{mode:0o600});
 const fake=installFakeBotmux(root);
 const caller={requestUserOpenId:'ou_test',requestUserUnionId:'on_test',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_numeric',hostCapabilities:['result_delivery_receipt_only_v1']};
@@ -51,7 +53,7 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','repair','partial','fail']){
+ for(mode of ['good','repair','partial','qualitative','fail']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
@@ -59,9 +61,12 @@ try{
   assert(delivery,'failure or result must be handed to the existing user-visible host path');
   if(mode==='fail'){
    assert(delivery.markdown.includes('numeric_verification'));assert(!delivery.markdown.includes('5.30'));
+  }else if(mode==='qualitative'){
+   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
   }else{
-   assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('999'));
-   if(mode==='partial')assert(delivery.markdown.includes('部分定量内容未能核验'));
+   assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('999'));assert(!delivery.markdown.includes('outside.invalid'));
+   if(mode==='partial')assert(delivery.markdown.includes('安全的摘要'));
+
   }
   assert.equal(queryCalls-before,1,'repair must not requery');
   assert.equal(calls,mode==='good'?1:2,'exactly one optional repair, no retry loop');

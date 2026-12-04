@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { runNativeResultTask } from '../src/result-agent/native-cli.js';
-import { claudeTestRuntime } from './claude-test-runtime.mjs';
+import { quantitativeNativeTestRuntime } from './quantitative-test-python.mjs';
 
 if (process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('fenced_runtime_required');
 const root = mkdtempSync(join(tmpdir(), 'numeric-task-'));
@@ -49,7 +49,7 @@ const server = createServer(async (req, res) => {
   res.end('data: [DONE]\n\n');
 });
 try {
-  runtime = claudeTestRuntime();
+  runtime = quantitativeNativeTestRuntime();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   for (partialCase of [false, true]) {
     calls = 0; toolFailed = false; providerRequests = [];
