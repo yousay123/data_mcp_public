@@ -4,7 +4,7 @@ import {runIsolatedResultAgent} from '../src/mcp/result-agent-client.js';import 
 const root=mkdtempSync(join(tmpdir(),'native-parent-cleanup-')),fake=join(root,'fake-cli'),marker=join(root,'started.json');let currentChild;
 writeFileSync(fake,`#!/usr/bin/env node
 const fs=require('fs'),r=require('readline').createInterface({input:process.stdin});
-r.on('line',line=>{const p=JSON.parse(line);if(p.id!==undefined)process.stdout.write(JSON.stringify({id:p.id,result:p.method==='thread/start'?{thread:{id:'synthetic'}}:{}})+'\\n');if(p.method==='turn/start'){fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({child:process.pid,worker:process.ppid}));process.kill(process.ppid,'SIGSTOP');}});`,{mode:0o700});
+r.on('line',line=>{const p=JSON.parse(line);if(p.id!==undefined)process.stdout.write(JSON.stringify({id:p.id,result:p.method==='thread/start'?{thread:{id:'synthetic'}}:p.method==='turn/start'?{turn:{id:'synthetic-turn'}}:{}})+'\\n');if(p.method==='turn/start'){fs.writeFileSync(${JSON.stringify(marker)},JSON.stringify({child:process.pid,worker:process.ppid}));process.kill(process.ppid,'SIGSTOP');}});`,{mode:0o700});
 const server=createServer((req,res)=>{req.resume();req.on('end',()=>res.end(JSON.stringify({count:100,max_model_len:262144})));});await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const url='http://127.0.0.1:'+server.address().port,columns=[{name:'x',type:'String'}];
 async function scenario(mode,fn=runIsolatedResultAgent){

@@ -1,3 +1,4 @@
+import { createQuantitativeTaskRunner } from './verification-repair.js';
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
@@ -450,7 +451,9 @@ export async function runInternalResultAgent(options) {
         deadlineMs: config.deadlineMs, onTestExceptionUsed: options.onTestExceptionUsed });
       const limit = validatePreparedModelCapacity(capacity, config);
       nativeAudit.tokenBudgetStatus='checked';
-      const run=extra=>runNativeResultTask({...options,...extra,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative});
+      const run=createQuantitativeTaskRunner({ runTask:runNativeResultTask,
+        taskOptions:{...options,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
+        checkTime:()=>requireTime(config), combineAudit:combinedModelTrace });
       let result;
       try{result=await run({});}
       catch(first){

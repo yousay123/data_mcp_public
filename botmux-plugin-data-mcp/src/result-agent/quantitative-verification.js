@@ -1,0 +1,133 @@
+import { spawn } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const policy = 'quantitative-v1';
+const kernel = fileURLToPath(new URL('./verification/kernel.py', import.meta.url));
+const hash = value => createHash('sha256').update(value).digest('hex');
+export function quantitativePolicyEnabled({ protectedResult, appId, runtimeConfig }) {
+  const configured = runtimeConfig.value('DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID');
+  return protectedResult === true && typeof configured === 'string' && /^cli_[a-z0-9]+$/.test(configured)
+    && configured === appId;
+}
+
+function artifactSnapshot(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > 8*1024*1024) throw new Error('result_agent_numeric_artifact_invalid');
+    const bytes = readFileSync(fd), after = fstatSync(fd);
+    if (bytes.length !== stat.size || stat.ino !== after.ino || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs
+      || stat.ctimeMs !== after.ctimeMs || after.nlink !== 1) throw new Error('result_agent_numeric_artifact_changed');
+    return { bytes, digest: hash(bytes) };
+  } finally { closeSync(fd); }
+}
+
+const artifactHash = path => artifactSnapshot(path).digest;
+
+export function sealQuantitativeResult(markdown, files, source, status) {
+  return { policy, sourceHash: hash(source), bodyHash: hash(markdown), status, verifiedScope: 'bound-facts-tables-charts',
+    files: files.map(file => ({ path: file.path, filename: file.filename, digest: artifactHash(file.path) })) };
+}
+
+/** Private parent-side boundary. Never put this receipt or its paths in an outer
+ * model response; ordinary receipt-only projection remains in control. */
+export function assertQuantitativeSeal(authored) {
+  const seal = authored.quantitativeSeal;
+  if (!seal) return;
+  if (seal.policy !== policy || (!['verified', 'partial', 'not_applicable'].includes(seal.status) || seal.verifiedScope !== 'bound-facts-tables-charts') || seal.bodyHash !== hash(authored.markdown)
+    || seal.files.length !== authored.files.length || seal.files.some((entry, i) => entry.path !== authored.files[i].path
+      || entry.filename !== authored.files[i].filename || entry.digest !== artifactHash(entry.path))) {
+    throw new Error('result_agent_numeric_seal_changed');
+  }
+}
+
+export async function verifyQuantitativeCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [] }) {
+  if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
+  let parsed;
+  try { parsed = JSON.parse(candidate); } catch { parsed = null; }
+  const attachmentSnapshots = files.map(file => artifactSnapshot(file.path));
+  const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
+  const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: trustedResourceUrls });
+  const result = await new Promise((resolve, reject) => {
+    // A fresh allowlisted env ignores task/user PYTHONPATH. Only shipped trusted code is imported;
+    // charts.py is imported explicitly by kernel.py from its own directory.
+    const child = spawn(python, ['-E', '-s', '-B', kernel], { cwd: dirname(kernel), env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8',
+      MPLCONFIGDIR: join(outbound, '.numeric-mpl-cache') }, stdio: ['pipe', 'pipe', 'pipe'], signal });
+    const timer = setTimeout(() => child.kill('SIGKILL'), Math.max(1, Math.min(30000, deadlineMs - Date.now())));
+    let text = '', bytes = 0;
+    child.stdout.on('data', chunk => { bytes += chunk.length; if (bytes > 24*1024*1024) child.kill('SIGKILL'); else text += chunk; });
+    // Warnings from ordinary rendering can include source labels; stay private.
+    child.stderr.resume();
+    child.stdin.on('error', () => {});
+    child.once('error', () => { clearTimeout(timer); reject(new Error('result_agent_numeric_verifier_failed')); });
+    child.once('close', code => {
+      clearTimeout(timer);
+      if (Date.now() >= deadlineMs || signal?.aborted) { reject(new Error('result_agent_timeout')); return; }
+      try {
+        if (code !== 0 || bytes > 24*1024*1024) throw new Error();
+        const value = JSON.parse(text);
+        if (value.policy !== policy || !['verified', 'partial', 'repair', 'not_applicable'].includes(value.status)) throw new Error();
+        resolve(value);
+      } catch { reject(new Error('result_agent_numeric_verifier_failed')); }
+    });
+    child.stdin.end(request);
+  });
+  if (result.status === 'repair') {
+    const error = new Error('result_agent_numeric_validation_failed');
+    error.numericFeedback = result.errors; error.numericCandidate = candidate;
+    throw error;
+  }
+  if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
+  let markdown = result.markdown;
+  const generated = [];
+  try {
+    for (const chart of result.charts) {
+      const filename = `verified-${chart.id}.png`, path = join(outbound, `result-agent-${taskId}-${randomUUID()}-${filename}`);
+      const bytes = Buffer.from(chart.image_base64, 'base64');
+      if (bytes.length > 8*1024*1024 || !bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('result_agent_numeric_chart_invalid');
+      writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
+      generated.push({ path, filename, type: 'chart' });
+      const marker = `{{verified_chart:${chart.id}}}`;
+      const placed = `> ${chart.caption}\n\n![已核验数据图](${filename})`;
+      markdown = markdown.includes(marker) ? markdown.replaceAll(marker, placed) : markdown + '\n\n' + placed;
+    }
+    // Existing arbitrary outputs remain available. They are not certified by a
+    // model-provided ledger/hash and cannot silently inherit the verified badge.
+    const accepted = files.filter((file,index)=>result.image_attachments.includes(index));
+    const discardedFiles = files.filter((file,index)=>!result.image_attachments.includes(index));
+    for (const file of accepted) {
+      const safeName = file.filename.replace(/[\\`*_{}[\]<>|!#]/g, '\\$&').replace(/[\r\n]/g,' ');
+      markdown += `\n\n图表未经程序核验：${safeName}\n\n![未核验图表](${encodeURIComponent(file.filename)})`;
+    }
+    if(discardedFiles.length)markdown += '\n\n所请求的自由附件尚未接入程序核验，未交付；已保留可核验的正文及表格。原样 Excel 可使用现有服务端导出路径。';
+    const combined = [...accepted, ...generated];
+    if (new Set(combined.map(file=>file.filename)).size !== combined.length) throw new Error('result_agent_numeric_artifact_invalid');
+    if (combined.length > 6 || combined.reduce((n, file) => n + fstatFileSize(file.path), 0) > 16*1024*1024) throw new Error('result_agent_numeric_artifact_capacity');
+    if (markdown.length > 50000) throw new Error('result_agent_numeric_artifact_capacity');
+    const certificationStatus = files.length ? 'partial' : result.status;
+    const seal = sealQuantitativeResult(markdown, combined, source, certificationStatus);
+    for (let index = 0; index < accepted.length; index++) {
+      const originalIndex = files.indexOf(accepted[index]);
+      if (seal.files[index].digest !== attachmentSnapshots[originalIndex].digest) throw new Error('result_agent_numeric_artifact_changed');
+    }
+    return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
+      audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
+        numericCharts: generated.length, numericUnverifiedFiles: files.length } };
+  } catch (error) {
+    for (const file of generated) try { rmSync(file.path); } catch {}
+    throw error;
+  }
+}
+function fstatFileSize(path) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try { return fstatSync(fd).size; } finally { closeSync(fd); }
+}
+
+export function appendQuantitativeStorageNotice(authored) {
+  assertQuantitativeSeal(authored);
+  authored.markdown += '\n\n> 本次结果未能保存，后续追问暂不可用。';
+  if (authored.quantitativeSeal) authored.quantitativeSeal = { ...authored.quantitativeSeal, bodyHash: hash(authored.markdown) };
+}

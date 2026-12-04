@@ -28,6 +28,9 @@ export function userFailureMarkdown(failure = {}) {
   } else if (/permission|access.denied|not.enough.privileges|授权|权限/i.test(signature)) {
     category = 'permission_denied'; reason = '执行人没有所需权限';
     action = '请按下方库表或权限信息申请权限；不会使用机器人权限替代本人权限。';
+  } else if (/^result_agent_numeric_/.test(code)) {
+    category = 'numeric_verification'; reason = '本次定量内容未能完成程序核验';
+    action = '未交付未通过的数字内容；请引用本卡片排查具体核验限制。';
   } else if (/result_agent|result_processing|delivery_failed/i.test(code) || failure?.stage === 'result_processing') {
     category = 'processing_failed'; reason = '内网模型加工环节未完成';
     action = '请引用本卡片排查加工配置或模型服务，不要重复发送未知状态的外部写入。';

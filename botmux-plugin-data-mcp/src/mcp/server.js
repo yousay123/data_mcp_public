@@ -1,3 +1,4 @@
+import { quantitativePolicyEnabled, assertQuantitativeSeal, appendQuantitativeStorageNotice } from '../result-agent/quantitative-verification.js';
 import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { receiptOnlyEnabled, receiptOnlyToolResult } from './receipt-only-egress.js';
@@ -701,7 +702,10 @@ async function runResultAgent(result, args, runtimeConfig, timeoutMs, modelCapac
   const checkpointHint = registered ? `\n\n受信资源定位（不是完成证明或执行授权）：${JSON.stringify(registered)}。优先核验并使用已登记资源，不能为绕过未知步骤而重建。旧未决请求保持隔离，不重放；请求受控工具时由宿主独立核验当前身份、授权、目标及防重复状态。` : '';
   const originalQuestion = typeof args.question === 'string' && args.question.trim()
     ? args.question.trim() + resourceHint + checkpointHint : '请基于本次查询结果生成用户要求的产物' + resourceHint + checkpointHint;
-  return runIsolatedResultAgent({
+  const turnContext = modelEgressContext.getStore();
+  const numericVerification = quantitativePolicyEnabled({ protectedResult: turnContext?.protected, appId: turnContext?.appId, runtimeConfig });
+  const authored = await runIsolatedResultAgent({
+    numericVerification,
     result,
     question: toolPolicy?.blocked ? `${originalQuestion}\n\n宿主恢复约束：此前外部写入的副作用仍未确认。可信只读调用和本地分析/文件可继续。外部写入必须经过现有受控工具的身份、资源目标和意图核验；未知或已执行的同一请求不得重放。所需安全凭证或通道缺失则停止。不由模型换 ID 或清除旧未决。按本轮实际 ACK 报告完成或缺项，并单独保留旧外部操作未知；整体 degraded 不代表本轮所有产物失败。` : originalQuestion,
     trustedResourceUrls: registered?.url ? [registered.url] : [],
@@ -715,6 +719,14 @@ async function runResultAgent(result, args, runtimeConfig, timeoutMs, modelCapac
     modelCapacity,
     executeHostTool: toolPolicy ? toolPolicy.wrap(privateToolForCurrentCall()) : privateToolForCurrentCall(),
   });
+  if (numericVerification && !authored.quantitativeSeal) throw new Error('result_agent_numeric_seal_missing');
+  assertQuantitativeSeal(authored);
+  return authored;
+}
+
+function safeQuantitativeAudit(value) {
+  if (!['verified','partial','failed','not_applicable'].includes(value.numericStatus)) return {};
+  return { numericStatus:value.numericStatus, ...Object.fromEntries(['numericFacts','numericTables','numericCharts','numericUnverifiedFiles'].filter(key=>Number.isSafeInteger(value[key])&&value[key]>=0&&value[key]<=50000).map(key=>[key,value[key]])) };
 }
 
 function resultAgentAuditDetail(trace, result) {
@@ -748,6 +760,7 @@ function resultAgentAuditDetail(trace, result) {
     latencyMs: detail.latencyMs,
     ...safeNativeTiming(detail),
     analysisHelperUsage: detail.analysisHelperUsage,
+    ...safeQuantitativeAudit(detail),
     httpStatus: detail.httpStatus,
     modelAttemptCount: detail.modelAttemptCount,
     modelRetriesUsed: detail.modelRetriesUsed,
@@ -773,6 +786,10 @@ function resultAgentAuditStatus(error) {
     'result_agent_invalid_chunk_config', 'result_agent_invalid_chunk_facts', 'result_agent_invalid_chunk_evidence',
     'result_agent_result_incomplete', 'result_agent_context_budget_exceeded', 'result_agent_token_budget_unavailable', 'result_agent_invalid_result_requirements',
     'result_agent_output_truncated', 'result_agent_invalid_model_config', 'result_agent_invalid_retry_config',
+    'result_agent_numeric_validation_failed', 'result_agent_numeric_verifier_failed',
+    'result_agent_numeric_seal_missing', 'result_agent_numeric_seal_changed',
+    'result_agent_numeric_artifact_invalid', 'result_agent_numeric_artifact_changed',
+    'result_agent_numeric_artifact_capacity', 'result_agent_numeric_chart_invalid',
     'result_agent_free_text_not_allowed',
     'result_agent_invalid_analysis_detail',
     'result_agent_not_configured',
@@ -1189,7 +1206,7 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
       committedVersion=reservedVersion;
       const code=storageFailureCode(error);
       analysisOutcome={...analysisOutcome,storage:{status:'unavailable',can_continue:false,error_code:code}};
-      authored.markdown+='\n\n> 本次结果未能保存，后续追问暂不可用。';
+      appendQuantitativeStorageNotice(authored);
       try { store.audit(identity, caller.turnId || 'initial', args.question || '', reservedVersion, 'storage_failed',Date.now(),{errorCode:code,...error?.storageAudit}); }
       catch { /* best-effort non-sensitive audit; delivery receipt still attempted */ }
     }
@@ -1203,6 +1220,7 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
       ...(authored.files.length ? { files: authored.files } : {}),
       responseKind: 'final',
     },
+    ...(authored.quantitativeSeal ? { quantitativeSeal: authored.quantitativeSeal } : {}),
     ...(committedVersion ? { resultGuard: { store, identity, version: committedVersion, generationId: reservedGeneration } } : {}),
   };
 }
@@ -1282,6 +1300,7 @@ async function continueQueryResult(caller, args, runtimeConfig) {
         ...(authored.files.length ? { files: authored.files } : {}),
         responseKind: 'final',
       },
+      ...(authored.quantitativeSeal ? { quantitativeSeal: authored.quantitativeSeal } : {}),
       resultGuard: { store, identity, ...expectedRevision },
     };
   } catch (error) {
@@ -1356,6 +1375,7 @@ async function sendPreparedDirectReply(caller, prepared) {
     };
     try {
       if (guard) guard.store.assertMetadataVersion(guard.identity, guard);
+      if (prepared.quantitativeSeal) assertQuantitativeSeal({ ...prepared.delivery, files: prepared.delivery.files || [], quantitativeSeal: prepared.quantitativeSeal });
       observeReceipt({ status: 'pending' });
       const responseKind = guard && !guard.store.reserveTurn(guard.identity, caller.turnId, Date.now(), ['delivery_primary'])
         ? 'auxiliary' : 'final';
@@ -2258,7 +2278,7 @@ input.on('line', (line) => {
       protectedEgress = receiptOnlyEnabled(dataMcpModelMode(), caller,
         nonBlankProcessEnv('DATA_MCP_RESULT_DELIVERY_READ_POLICY'));
     } catch {}
-    modelEgressContext.run({ protected: protectedEgress, name: request.params?.name }, async () => {
+    modelEgressContext.run({ protected: protectedEgress, appId: caller?.requestLarkAppId, name: request.params?.name }, async () => {
       try {
         await runPrivateToolCall(request, () => handleToolCall(request));
       } catch {
