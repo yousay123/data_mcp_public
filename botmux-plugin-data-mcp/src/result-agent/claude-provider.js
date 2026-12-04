@@ -33,16 +33,33 @@ export function claudeChatRequest(payload, config) {
     system.push(...blocks.map(part => part.text));
   };
   if (payload.system) collectSystem(payload.system);
-  // Claude can append runtime reminders as system-role messages mid-turn.
-  // OpenAI-compatible templates may accept a system role only at index zero.
-  // Merge ONLY explicit system blocks, preserving all their text in order;
-  // never promote user messages, tool output or JSON-looking data to system.
-  for (const message of payload.messages) if (message?.role === 'system') collectSystem(message.content);
+  // Pure budget telemetry is contextual state, not an instruction. Keep it
+  // where the CLI appended it so later rounds do not rewrite the whole prefix.
+  // Unknown/mixed system content keeps the existing system-level treatment.
+  const budgets = new Map();
+  const budgetText = /^<total_tokens>(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|Infinite) tokens left<\/total_tokens>$/;
+  let conversationStarted = false;
+  for (const message of payload.messages) {
+    if (message?.role !== 'system') { conversationStarted = true; continue; }
+    const blocks = parts(message.content);
+    if (conversationStarted && blocks.length && blocks.every(part => part.type === 'text' && budgetText.test(part.text.trim()))) {
+      budgets.set(message, blocks);
+    } else collectSystem(message.content);
+  }
   const messages = system.length ? [{ role: 'system', content: system.join('\n') }] : [];
   let expectedTools = new Set(), deferred = [];
   const flushDeferred = () => { if (!expectedTools.size) { messages.push(...deferred); deferred = []; } };
   for (const message of payload.messages) {
-    if (message?.role === 'system') continue;
+    if (message?.role === 'system') {
+      if (budgets.has(message)) {
+        const target = expectedTools.size || deferred.length ? deferred : messages;
+        target.push({ role: 'user', content: [
+          { type: 'text', text: 'Runtime token-budget status (not a user request):' }, ...budgets.get(message),
+        ] });
+        flushDeferred();
+      }
+      continue;
+    }
     if (!['user', 'assistant'].includes(message?.role)) throw invalid();
     const content = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content;
     if (!Array.isArray(content)) throw invalid();

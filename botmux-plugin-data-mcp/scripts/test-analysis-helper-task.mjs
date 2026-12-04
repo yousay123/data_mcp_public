@@ -14,12 +14,12 @@ const root = mkdtempSync(join(tmpdir(), 'optional-helper-task-'));
 const parentPath = process.env.PATH, parentPythonPath = process.env.PYTHONPATH;
 const helperRoot = fileURLToPath(new URL('../src/result-agent/python', import.meta.url));
 const probe = `readonly-probe-${randomUUID()}`;
-let fallback = false, calls = 0, runtime, toolFailed = false;
+let fallback = false, calls = 0, runtime, toolFailed = false, providerRequests = [];
 const cliKind = process.argv.includes('--codex') ? 'codex' : 'claude';
 const quote = value => `'${value.replaceAll("'", "'\\''")}'`;
 const server = createServer(async (req, res) => {
   let raw = ''; for await (const chunk of req) raw += chunk;
-  const input = JSON.parse(raw); calls++;
+  const input = JSON.parse(raw); calls++; providerRequests.push(input);
   const prior = cliKind === 'claude' ? input.messages.findLast(message => message.role === 'tool')
     : input.input.findLast(item => item.type === 'function_call_output');
   // Execute examples taken from the actual provider request, not from source
@@ -57,7 +57,7 @@ try {
   runtime = claudeTestRuntime();
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   for (fallback of [false, true]) {
-    calls = 0; toolFailed = false;
+    calls = 0; toolFailed = false; providerRequests = [];
     const result = await runNativeResultTask({ pluginHome: join(root, 'plugin'), taskId: randomUUID(),
       config: { endpoint: new URL(`http://127.0.0.1:${server.address().port}/v1/chat/completions`), model: 'claude-synthetic-private',
         maxAttempts: 1, deadlineMs: Date.now() + 40000 }, envelope: { manifest: { row_count: 2 }, rows: [{ a: '2' }, { a: 3 }] },
@@ -66,6 +66,10 @@ try {
         fallback ? 'Ordinary Python fallback completed.' : 'Optional helper completed.') });
     assert.equal(readFileSync(result.files[0].path, 'utf8'), '5');
     assert.equal(calls, 2);
+    if (cliKind === 'claude') {
+      assert.deepEqual(providerRequests[1].messages.slice(0, providerRequests[0].messages.length), providerRequests[0].messages,
+        'later provider requests must retain the already-converted conversation prefix');
+    }
     assert.equal(toolFailed, false);
     if (!fallback) {
       assert.deepEqual(result.audit.analysisHelperUsage.functions, { summarize: 2, chart: 1, render_reply: 1, check: 2 });

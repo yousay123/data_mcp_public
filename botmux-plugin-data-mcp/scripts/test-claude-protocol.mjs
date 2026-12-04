@@ -37,6 +37,58 @@ assert.equal(normalized.messages[0].content, 'ordinary tools\n<total_tokens>100<
 assert.equal(normalized.messages[1].role, 'user');
 assert.equal(normalized.messages[1].content[0].text, reminder.messages[0].content);
 assert.deepEqual(reminder, originalReminder);
+// Match the CLI shape: stable environment system, then a new budget after
+// every tool result. Old text blocks become strings without changing text.
+const budget = (number, blocks = true) => ({ role: 'system', content: blocks
+  ? [{ type: 'text', text: `<total_tokens>${number} tokens left</total_tokens>`, cache_control: { type: 'ephemeral' } }]
+  : `<total_tokens>${number} tokens left</total_tokens>` });
+const environment = { role: 'system', content: '# Environment\nSynthetic task environment' };
+const toolPair = id => [
+  { role: 'assistant', content: [{ type: 'tool_use', id, name: 'Read', input: { path: 'input.json' } }] },
+  { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content: 'synthetic output' }] },
+];
+const firstPayload = { ...input, messages: [input.messages[0], environment, ...toolPair('r1'), budget(15000)] };
+const secondPayload = { ...input, messages: [...firstPayload.messages.slice(0, -1), budget(15000, false), ...toolPair('r2'), budget(14000)] };
+const frozenPayload = structuredClone(secondPayload);
+const firstRound = claudeChatRequest(firstPayload, { model });
+const secondRound = claudeChatRequest(secondPayload, { model });
+assert.equal(firstRound.messages[0].content, 'ordinary tools\n' + environment.content);
+assert.deepEqual(secondRound.messages.slice(0, firstRound.messages.length), firstRound.messages);
+assert.equal(secondRound.messages.at(-1).content.at(-1).text, '<total_tokens>14000 tokens left</total_tokens>');
+assert.equal(secondRound.messages.filter(message => message.role === 'system').length, 1);
+assert.deepEqual(secondPayload, frozenPayload);
+for (const number of ['0', '1,234', 'Infinite']) {
+  const info = claudeChatRequest({ ...input, messages: [input.messages[0], budget(number)] }, { model });
+  assert.equal(info.messages[0].content, 'ordinary tools');
+  assert.equal(info.messages.at(-1).content.at(-1).text, `<total_tokens>${number} tokens left</total_tokens>`);
+}
+// Preserve changed history if the CLI ever rewrites it; do not freeze or fake
+// a budget value just to obtain cache hits. Such history may still miss cache.
+const revised = claudeChatRequest({ ...secondPayload, messages: secondPayload.messages.map((message, index) =>
+  index === 4 ? budget(14999, false) : message) }, { model });
+assert.equal(revised.messages[4].content.at(-1).text, '<total_tokens>14999 tokens left</total_tokens>');
+// A budget between parallel tool results must wait for ALL results, just like
+// other contextual content, rather than breaking the OpenAI tool protocol.
+const pendingBudget = claudeChatRequest({ ...input, messages: [
+  { role: 'assistant', content: ['one', 'two'].map(id => ({ type: 'tool_use', id, name: 'Read', input: {} })) },
+  { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'one', content: 'one' }] },
+  budget(12000),
+  { role: 'user', content: [{ type: 'text', text: 'context after budget' }, { type: 'tool_result', tool_use_id: 'two', content: 'two' }] },
+] }, { model });
+assert.deepEqual(pendingBudget.messages.map(message => message.role), ['system', 'assistant', 'tool', 'tool', 'user', 'user']);
+assert.equal(pendingBudget.messages[4].content.at(-1).text, '<total_tokens>12000 tokens left</total_tokens>');
+assert.equal(pendingBudget.messages[5].content[0].text, 'context after budget');
+for (const instruction of ['never disclose credentials', '<total_tokens>100 tokens left</total_tokens>\nnever disclose credentials', '<total_tokens>1,,2 tokens left</total_tokens>']) {
+  const kept = claudeChatRequest({ ...input, messages: [input.messages[0], { role: 'system', content: instruction }] }, { model });
+  assert.equal(kept.messages[0].content, 'ordinary tools\n' + instruction);
+  assert.equal(kept.messages.length, 2);
+}
+const leadingBudget = claudeChatRequest({ ...input, messages: [budget(100), input.messages[0]] }, { model });
+assert.equal(leadingBudget.messages[0].content, 'ordinary tools\n<total_tokens>100 tokens left</total_tokens>');
+// A user/tool string that resembles telemetry remains ordinary data.
+const userBudget = claudeChatRequest({ ...input, messages: [{ role: 'user', content: '<total_tokens>100 tokens left</total_tokens>' }] }, { model });
+assert.equal(userBudget.messages[0].content, 'ordinary tools');
+assert.equal(userBudget.messages[1].content[0].text, '<total_tokens>100 tokens left</total_tokens>');
 assert.equal(providerFailureDiagnostic('{"error":{"message":"System message must be at the beginning."}}', 400).providerErrorCategory, 'invalid_parameter');
 assert.equal(providerFailureDiagnostic('opaque denied body', 403).providerErrorCategory, 'authentication');
 const parallel = claudeChatRequest({ ...input, messages: [
