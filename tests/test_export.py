@@ -1086,3 +1086,40 @@ def test_export_query_to_excel_file_does_not_create_file_for_plain_query(monkeyp
     assert result["status"] == Status.SUCCESS
     assert "file" not in result
     assert not re.search(r"https?://", str(result))
+
+
+@pytest.mark.parametrize("operation", ["export", "query"])
+@pytest.mark.parametrize("error_code", ["query_result_byte_limit_exceeded", "permission_denied"])
+def test_byte_limit_guidance_is_scoped_to_the_export_operation(
+    monkeypatch, tmp_path: Path, operation: str, error_code: str
+) -> None:
+    outbox = tmp_path / "outbox"
+    service = DataMcpService(build_container(Settings(
+        METADATA_PROVIDER="memory", DATA_MCP_EXPORT_OUTBOX_DIR=outbox
+    )))
+    original_message = (
+        "数据库响应超过服务字节容量，未返回部分数据；请在 SQL 中汇总、缩小范围或使用导出"
+        if error_code == "query_result_byte_limit_exceeded" else "执行人没有所需权限"
+    )
+    failure = {"status": Status.ERROR, "error_code": error_code,
+               "message": original_message, "query_id": "q_synthetic_limit",
+               "result_class": "inconclusive", "retryable": False}
+    monkeypatch.setattr(service, "_execute_sql_for_user", lambda *a, **kw: failure)
+    sql = "SELECT 1 AS cnt"
+    method = service.export_query_to_excel_file if operation == "export" else service.run_query_for_user
+    result = method(
+        request_user_union_id="on_example_user", request_user_open_id="ou_example_user",
+        request_lark_app_id=APP_ID, sql=sql,
+        query_plan_id=service.query_plans.issue(
+            "on_example_user", sql, "tchouse-c", session_id=SESSION_ID, lark_app_id=APP_ID
+        ), audit_context=HUMAN_AUDIT_CONTEXT,
+    )
+    for key in ["status", "error_code", "query_id", "result_class", "retryable"]:
+        assert result[key] == failure[key]
+    if operation == "export" and error_code == "query_result_byte_limit_exceeded":
+        assert "缩小时间范围" in result["message"] and "分批导出" in result["message"]
+        assert "或使用导出" not in result["message"]
+    else:
+        assert result["message"] == original_message
+    assert failure["message"] == original_message
+    assert "file" not in result and not outbox.exists()
