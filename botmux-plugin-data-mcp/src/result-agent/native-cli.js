@@ -185,7 +185,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
             if (res.destroyed || stopped) return;
             res.writeHead(result === null ? 202 : 200, { 'content-type': 'application/json' }); res.end(result === null ? '' : JSON.stringify(result));
           } else await handleClaudeInference(payload, res, { config, runtimeConfig: options.runtimeConfig, check, audit, timing,
-            requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, recoverableFailures: options.numericVerification === true, onTestExceptionUsed: options.onTestExceptionUsed });
+            requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, recoverableFailures: options.numericVerification === true && !!options.numericRepair, onTestExceptionUsed: options.onTestExceptionUsed });
         } catch { if (!res.headersSent) res.writeHead(403); res.end(); }
       });
       return;
@@ -215,7 +215,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
         providerTiming = timing.provider(body, payload);
         let observer, terminal, status;
         const requestFailed = () => {
-          if (options.numericVerification && !stopped && !res.destroyed && !req.aborted && Date.now() < config.deadlineMs
+          if (options.numericVerification && options.numericRepair && !stopped && !res.destroyed && !req.aborted && Date.now() < config.deadlineMs
             && (status === undefined || status === 200 || status >= 500 || [408, 429].includes(status))) {
             failTurn(new Error('result_agent_model_request_failed'));
           }
@@ -270,7 +270,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
           response.on('error', () => { requestFailed(); res.destroy(); });
         });
         upstreamRequests.add(upstream);
-        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error(options.numericVerification && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout'));},Math.max(1,Math.min(config.requestTimeoutMs??300000,config.deadlineMs-Date.now())));
+        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error(options.numericVerification && options.numericRepair && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout'));},Math.max(1,Math.min(config.requestTimeoutMs??300000,config.deadlineMs-Date.now())));
         upstream.on('error', () => { requestFailed(); finishProvider('failed'); if (!res.headersSent) res.writeHead(502); res.end(); });
         upstream.on('close', () => {if(status===undefined)finishProvider('interrupted');clearTimeout(requestTimer);upstreamRequests.delete(upstream);});
         res.on('close', () => { if (!res.writableEnded) { finishProvider('cancelled'); upstream.destroy(); } });
