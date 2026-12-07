@@ -7,6 +7,8 @@ const pluginDir = dirname(dirname(fileURLToPath(import.meta.url)));
 export default {
   mode: 'auto',
   pm2: {
+    // Secrets/config come from the dedicated file, never ambient host env.
+    envInheritance: 'system',
     script: 'service/api-runner-entry.js',
     cwd: pluginDir,
     env: {
