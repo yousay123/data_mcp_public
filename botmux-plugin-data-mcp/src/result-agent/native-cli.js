@@ -270,7 +270,10 @@ async function runNativeResultTaskImpl(options,lifetime) {
           response.on('error', () => { requestFailed(); res.destroy(); });
         });
         upstreamRequests.add(upstream);
-        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error(options.numericVerification && options.numericRepair && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout'));},Math.max(1,Math.min(config.requestTimeoutMs??300000,config.deadlineMs-Date.now())));
+        const remainingMs = Math.max(1, config.deadlineMs - Date.now());
+        const requestTimeoutMs = config.requestTimeoutMs ?? 300000;
+        const localDeadline = requestTimeoutMs < remainingMs;
+        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error(options.numericVerification && options.numericRepair && localDeadline && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout'));},Math.max(1,Math.min(requestTimeoutMs,remainingMs)));
         upstream.on('error', () => { requestFailed(); finishProvider('failed'); if (!res.headersSent) res.writeHead(502); res.end(); });
         upstream.on('close', () => {if(status===undefined)finishProvider('interrupted');clearTimeout(requestTimer);upstreamRequests.delete(upstream);});
         res.on('close', () => { if (!res.writableEnded) { finishProvider('cancelled'); upstream.destroy(); } });

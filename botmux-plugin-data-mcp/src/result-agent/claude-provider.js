@@ -283,8 +283,13 @@ export async function handleClaudeInference(payload, res, context) {
       response.on('close', () => { if (!response.complete) reject(!context.recoverableFailures); });
     });
     requests.add(upstream);
-    timer = setTimeout(() => { fail(new Error(context.recoverableFailures && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
-      Math.max(1, Math.min(config.requestTimeoutMs ?? 300000, config.deadlineMs - Date.now())));
+    const remainingMs = Math.max(1, config.deadlineMs - Date.now());
+    const requestTimeoutMs = config.requestTimeoutMs ?? 300000;
+    // Classify the timer's limiting budget, not just the wall clock: timers
+    // may fire slightly early, which must never make an overall deadline local.
+    const localDeadline = requestTimeoutMs < remainingMs;
+    timer = setTimeout(() => { fail(new Error(context.recoverableFailures && localDeadline && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
+      Math.max(1, Math.min(requestTimeoutMs, remainingMs)));
     upstream.on('error', () => { if (abortResponse) abortResponse(); else reject(); });
     // ClientRequest can close BEFORE IncomingMessage emits aborted/error.
     // Only the response handlers (or the deadline) may settle that response;

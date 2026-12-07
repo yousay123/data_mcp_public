@@ -28,6 +28,10 @@ try {
   {mode:'hang',protected:true,overall:true,expected:'result_agent_timeout'},
  ]) {
   mode=item.mode;const failures=[];
+  const realNow=Date.now;
+  // Real timers advance while the wall clock stays just before the deadline.
+  // This deterministically exercises timer early-fire classification.
+  if(item.overall){const frozen=Date.now();Date.now=()=>frozen;}
   const gateway=createServer(async(req,res)=>{
    req.resume();await new Promise(resolve=>req.on('end',resolve));
    await handleClaudeInference({model:'synthetic',stream:true,max_tokens:64,messages:[{role:'user',content:'synthetic'}]},res,{
@@ -41,7 +45,7 @@ try {
    const response=await fetch(`http://127.0.0.1:${gateway.address().port}`,{method:'POST',body:'{}',signal:AbortSignal.timeout(3000)});
    assert(!(await response.text()).includes('SYNTHETIC_PROVIDER_PRIVATE_ECHO'));
    assert.equal(failures[0],item.expected);
-  } finally {gateway.closeAllConnections();await new Promise(resolve=>gateway.close(resolve));}
+  } finally {Date.now=realNow;gateway.closeAllConnections();await new Promise(resolve=>gateway.close(resolve));}
  }
  console.log('numeric provider classification: protected request failure/timeout, unchanged ordinary mode, auth and absolute deadline do not become recoverable model failures passed');
 } finally {
