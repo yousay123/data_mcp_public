@@ -32,11 +32,11 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(mode==='repair'&&calls===1||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
+ if(['repair','repair_crash'].includes(mode)&&calls===1||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
  if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='999。';}
  if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
  const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
- res.end(JSON.stringify({markdown:'Prepared reply file.',replyFile:draft}));
+ res.end(JSON.stringify(mode==='repair_crash'&&calls===2?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -59,13 +59,15 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','repair','partial','qualitative','fail','markdown','broken','fenced','empty']){
+ for(mode of ['good','repair','partial','qualitative','fail','markdown','broken','fenced','empty','repair_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;
   assert(delivery,'failure or result must be handed to the existing user-visible host path');
-  if(mode==='fail'){
+  if(mode==='repair_crash'){
+   assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
+  }else if(mode==='fail'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));assert(delivery.markdown.includes('3.20'));assert(!delivery.markdown.includes('999'));
   }else if(mode==='broken'||mode==='empty'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));
@@ -88,13 +90,14 @@ try{
  const audits=join(home,'active-results-v1','audit.jsonl');
  assert(existsSync(audits),'host audit must be persisted');
  if(existsSync(audits)){
-  const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('5.30'));assert(!text.includes('amount 合计'));
+  const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('amount 合计'));
   const traces=text.trim().split('\n').map(JSON.parse).filter(e=>e.numeric_verification?.numericDrafts?.length).map(e=>e.numeric_verification);
   assert(traces.length,'numeric draft diagnostics must persist into the host audit');
   assert(traces.some(e=>e.numericDrafts.length===2&&e.numericDrafts[0].status==='repair'&&e.numericDrafts[1].stage==='repair'));
+  assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='unbound_quantitative_text')),'repair crash must retain initial diagnostics in actual runtime/store');
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='unbound_quantitative_text'))));
-  assert(!JSON.stringify(traces).includes('private'));
+  assert(!JSON.stringify(traces).includes('private'));assert(!JSON.stringify(traces).includes('5.30'));
 
  }
  const safe=safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:'initial',format:'json',status:'repair',id:sentinel,reasons:[{kind:'fact',code:'unsupported_or_invalid_definition',id:sentinel},{kind:'narrative',code:sentinel}]}]});

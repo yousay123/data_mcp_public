@@ -784,6 +784,7 @@ function resultAgentAuditStatus(error) {
     'result_agent_result_incomplete', 'result_agent_context_budget_exceeded', 'result_agent_token_budget_unavailable', 'result_agent_invalid_result_requirements',
     'result_agent_output_truncated', 'result_agent_invalid_model_config', 'result_agent_invalid_retry_config',
     'result_agent_numeric_validation_failed', 'result_agent_numeric_verifier_failed',
+    'result_agent_model_request_failed', 'result_agent_model_request_timeout',
     'result_agent_numeric_seal_missing', 'result_agent_numeric_seal_changed',
     'result_agent_numeric_artifact_invalid', 'result_agent_numeric_artifact_changed',
     'result_agent_numeric_artifact_capacity', 'result_agent_numeric_chart_invalid',

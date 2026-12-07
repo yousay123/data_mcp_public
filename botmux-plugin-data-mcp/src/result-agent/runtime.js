@@ -1,4 +1,4 @@
-import { safeNumericDrafts } from './quantitative-audit.js';
+import { combineQuantitativeAudit } from './quantitative-audit.js';
 import { createQuantitativeTaskRunner } from './verification-repair.js';
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
 import { createHash } from 'node:crypto';
@@ -8,7 +8,7 @@ import { analyzeChunks, chunkConfig } from './chunk-analysis.js';
 import { checkResultRequirements } from './result-requirements.js';
 import { providerFailureDiagnostic } from './model-input.js';
 import { pinnedModelLookup, resolvePrivateModelAddress } from '../mcp/private-network.js';
-import { runNativeResultTask } from './native-cli.js';
+import { runNativeResultTask, runNativeQuantitativeFallback } from './native-cli.js';
 import { combineNativeTiming } from './native-timing.js';
 import { createTokenBudgetMemo } from './token-budget-memo.js';
 const OUTPUTS=new Set(['analysis','excel','pdf','chart','document']);
@@ -416,7 +416,7 @@ function combinedModelTrace(previous, next, repair = true) {
   return {
     ...Object.fromEntries(['tokenBudgetStatus','inputTokens','contextLimitTokens','tokenBudgetMargin'].filter(key=>previous[key]!==undefined).map(key=>[key,previous[key]])),
     ...next, ...usage, ...combineNativeTiming(previous,next),
-    numericDrafts: safeNumericDrafts([...(previous.numericDrafts || []), ...(next.numericDrafts || [])]),
+    ...combineQuantitativeAudit(previous, next),
     latencyMs: (previous.latencyMs || 0) + (next.latencyMs || 0),
     modelAttemptCount: (previous.modelAttemptCount || 0) + (next.modelAttemptCount || 0),
     modelRetriesUsed: (previous.modelRetriesUsed || 0) + (next.modelRetriesUsed || 0),
@@ -453,7 +453,9 @@ export async function runInternalResultAgent(options) {
         deadlineMs: config.deadlineMs, onTestExceptionUsed: options.onTestExceptionUsed });
       const limit = validatePreparedModelCapacity(capacity, config);
       nativeAudit.tokenBudgetStatus='checked';
+      const recoverySource = options.numericVerification ? JSON.stringify(envelope) : undefined;
       const run=createQuantitativeTaskRunner({ runTask:runNativeResultTask,
+        recoverTask: options.numericVerification ? task => runNativeQuantitativeFallback({ ...task, envelope: JSON.parse(recoverySource) }) : undefined,
         taskOptions:{...options,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
         checkTime:()=>requireTime(config), combineAudit:combinedModelTrace });
       let result;

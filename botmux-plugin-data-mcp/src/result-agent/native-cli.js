@@ -82,6 +82,38 @@ export async function runNativeResultTask(options) {
   finally{stop();release(succeeded && options.deferCleanup === true);active.delete(stop);}
 }
 
+/** Program-only recovery over a frozen source and the initial private draft.
+ * Registered with the same cancellation set as ordinary native tasks. */
+export async function runNativeQuantitativeFallback(options) {
+  const { config, envelope, pluginHome, taskId, validateNarrative } = options;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const check = () => {
+    if (controller.signal.aborted) throw new Error('result_agent_cli_stopped');
+    if (Date.now() >= config.deadlineMs) throw new Error('result_agent_timeout');
+    if (config.parentPid && (process.ppid !== config.parentPid || !process.connected)) throw new Error('result_agent_parent_disconnected');
+  };
+  let result;
+  active.add(cancel);
+  try {
+    check();
+    if (!options.numericVerification || !options.numericRepair || !/^[a-f0-9-]{36}$/.test(taskId)) throw fail('invalid_task');
+    const source = Buffer.from(JSON.stringify({ manifest: envelope.manifest, rows: envelope.rows }));
+    const outbound = privateDirectory(resolve(installationDirectory(pluginHome), 'outbound'));
+    result = await verifyQuantitativeCandidate({ candidate: options.numericRepair.candidate, envelope, source,
+      files: [], outbound, taskId, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3',
+      deadlineMs: config.deadlineMs, signal: controller.signal, partial: true, draftStage: 'fallback',
+      trustedResourceUrls: options.trustedResourceUrls || [] });
+    validateNarrative(result.markdown, options.trustedResourceUrls || []);
+    check();
+    return { ...result, manifest: envelope.manifest, artifactTypes: ['analysis', ...result.files.map(f => f.type)] };
+  } catch (error) {
+    for (const file of result?.files || []) try { rmSync(file.path); } catch {}
+    if (result?.audit) error.resultAgentAudit = result.audit;
+    throw error;
+  } finally { active.delete(cancel); }
+}
+
 async function runNativeResultTaskImpl(options,lifetime) {
   const { config, envelope, question, outputs, pluginHome, taskId, validateNarrative } = options;
   const cliKind = resultCliKind(options.runtimeConfig);
@@ -153,7 +185,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
             if (res.destroyed || stopped) return;
             res.writeHead(result === null ? 202 : 200, { 'content-type': 'application/json' }); res.end(result === null ? '' : JSON.stringify(result));
           } else await handleClaudeInference(payload, res, { config, runtimeConfig: options.runtimeConfig, check, audit, timing,
-            requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, onTestExceptionUsed: options.onTestExceptionUsed });
+            requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, recoverableFailures: options.numericVerification === true, onTestExceptionUsed: options.onTestExceptionUsed });
         } catch { if (!res.headersSent) res.writeHead(403); res.end(); }
       });
       return;
@@ -182,6 +214,12 @@ async function runNativeResultTaskImpl(options,lifetime) {
         const body = Buffer.from(JSON.stringify(payload));
         providerTiming = timing.provider(body, payload);
         let observer, terminal, status;
+        const requestFailed = () => {
+          if (options.numericVerification && !stopped && !res.destroyed && !req.aborted && Date.now() < config.deadlineMs
+            && (status === undefined || status === 200 || status >= 500 || [408, 429].includes(status))) {
+            failTurn(new Error('result_agent_model_request_failed'));
+          }
+        };
         finishProvider = reason => {
           observer?.finish();
           providerTiming.end(status>=400 || terminal==='failed' ? 'failed'
@@ -216,10 +254,11 @@ async function runNativeResultTaskImpl(options,lifetime) {
               const diagnostic=providerFailureDiagnostic(Buffer.concat(chunks).toString('utf8'));
               Object.assign(audit,diagnostic);
               if(diagnostic.providerErrorCategory==='context_length')failTurn(new Error('result_agent_context_budget_exceeded'));
+              else requestFailed();
               res.writeHead(response.statusCode || 502, { 'content-type': 'application/json' });
               res.end(JSON.stringify({ error: { message: 'private_provider_rejected' } }));
             });
-            response.on('error',()=>{if(!res.headersSent)res.writeHead(502);res.end();});return;
+            response.on('error',()=>{requestFailed();if(!res.headersSent)res.writeHead(502);res.end();});return;
           }
           observer=createNativeStreamMetrics({onContent:()=>providerTiming.firstContent(),
             onImageToolRequested:id=>timing.imageToolRequested(id),
@@ -228,11 +267,11 @@ async function runNativeResultTaskImpl(options,lifetime) {
           res.writeHead(200, { 'content-type': 'text/event-stream' });
           response.on('data', data => { observer.push(data); if (!res.destroyed) res.write(data); });
           response.on('end', () => res.end());
-          response.on('error', () => res.destroy());
+          response.on('error', () => { requestFailed(); res.destroy(); });
         });
         upstreamRequests.add(upstream);
-        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error('result_agent_timeout'));},Math.max(1,Math.min(config.requestTimeoutMs??300000,config.deadlineMs-Date.now())));
-        upstream.on('error', () => { finishProvider('failed'); if (!res.headersSent) res.writeHead(502); res.end(); });
+        const requestTimer=setTimeout(()=>{upstream.destroy();failTurn(new Error(options.numericVerification && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout'));},Math.max(1,Math.min(config.requestTimeoutMs??300000,config.deadlineMs-Date.now())));
+        upstream.on('error', () => { requestFailed(); finishProvider('failed'); if (!res.headersSent) res.writeHead(502); res.end(); });
         upstream.on('close', () => {if(status===undefined)finishProvider('interrupted');clearTimeout(requestTimer);upstreamRequests.delete(upstream);});
         res.on('close', () => { if (!res.writableEnded) { finishProvider('cancelled'); upstream.destroy(); } });
         upstream.end(body);

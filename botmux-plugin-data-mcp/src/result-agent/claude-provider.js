@@ -238,6 +238,7 @@ export async function handleClaudeInference(payload, res, context) {
   const reject = (fatal = false) => {
     if (ended) return;
     if (fatal) fail(invalid());
+    else if (context.recoverableFailures) fail(new Error('result_agent_model_request_failed'));
     finish('failed'); upstream?.destroy(); if (!res.headersSent) res.writeHead(502); res.end();
   };
   audit.modelAttemptCount++;
@@ -258,6 +259,7 @@ export async function handleClaudeInference(payload, res, context) {
           Object.assign(audit, providerFailureDiagnostic(body, status));
           if (audit.providerErrorCategory === 'context_length') fail(new Error('result_agent_context_budget_exceeded'));
           else if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) fail(new Error(`result_agent_http_${status}`));
+          else if (context.recoverableFailures) fail(new Error('result_agent_model_request_failed'));
           finish('failed');
           // Return only a fixed error to the task. Upstream text may echo
           // prompts, protected rows or credentials and never crosses this bridge.
@@ -272,16 +274,16 @@ export async function handleClaudeInference(payload, res, context) {
         return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      abortResponse = () => reject(true);
+      abortResponse = () => reject(!context.recoverableFailures);
       const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
         emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
       response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
       response.on('end', () => { if (ended) return; try { stream.finish(); finish('completed'); res.end(); } catch { reject(true); } });
-      response.on('error', () => reject(true));
-      response.on('close', () => { if (!response.complete) reject(true); });
+      response.on('error', () => reject(!context.recoverableFailures));
+      response.on('close', () => { if (!response.complete) reject(!context.recoverableFailures); });
     });
     requests.add(upstream);
-    timer = setTimeout(() => { fail(new Error('result_agent_timeout')); reject(); },
+    timer = setTimeout(() => { fail(new Error(context.recoverableFailures && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
       Math.max(1, Math.min(config.requestTimeoutMs ?? 300000, config.deadlineMs - Date.now())));
     upstream.on('error', () => { if (abortResponse) abortResponse(); else reject(); });
     // ClientRequest can close BEFORE IncomingMessage emits aborted/error.

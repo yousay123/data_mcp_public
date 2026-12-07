@@ -6,7 +6,7 @@ const codes = new Set(['invalid_candidate', 'unbound_quantitative_text', 'missin
 export function safeNumericDrafts(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 4).flatMap(entry => {
-    if (!entry || !['initial', 'repair'].includes(entry.stage)
+    if (!entry || !['initial', 'repair', 'fallback'].includes(entry.stage)
       || !['json', 'fenced_json', 'markdown', 'invalid_json'].includes(entry.format)
       || !['repair', ...statuses].includes(entry.status)) return [];
     const reasons = Array.isArray(entry.reasons) ? entry.reasons.slice(0, 16).flatMap(reason =>
@@ -19,5 +19,12 @@ export function safeQuantitativeAudit(value) {
   return { numericStatus: value.numericStatus,
     ...Object.fromEntries(['numericFacts', 'numericTables', 'numericCharts', 'numericUnverifiedFiles']
       .filter(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000).map(key => [key, value[key]])),
-    numericDrafts: safeNumericDrafts(value.numericDrafts) };
+    numericDrafts: safeNumericDrafts(value.numericDrafts),
+    ...(['result_agent_model_request_failed', 'result_agent_model_request_timeout'].includes(value.numericRepairFailure)
+      ? { numericRepairFailure: value.numericRepairFailure } : {}) };
+}
+export function combineQuantitativeAudit(previous, next) {
+  return safeQuantitativeAudit({ ...previous, ...next,
+    numericStatus: next.numericStatus ?? previous.numericStatus,
+    numericDrafts: [...safeNumericDrafts(previous.numericDrafts), ...safeNumericDrafts(next.numericDrafts)] });
 }

@@ -46,3 +46,5 @@
 ## 本地测试 Python 分工
 
 服务与 Excel 测试的 `DATA_MCP_TEST_PYTHON` 需要服务端依赖（如 pydantic）。核验内核、边界与投递测试独立使用 `DATA_MCP_RESULT_TEST_PYTHON`（需要 matplotlib、Pillow）；未指定时沿用 `CLAUDE_TEST_PYTHON`，再回落到 PATH 的 python3，不读取服务测试变量。真实 native 合成测试也支持这个结果端变量。两套解释器可分别配置后一次运行插件全量测试，不需要修改共享环境。
+
+真实模型的部署前验收与组合结束方式回归，见 [数字核验真实模型验收](numeric-real-model-acceptance.md)。确定性夹具通过不等于真实模型验收通过。
