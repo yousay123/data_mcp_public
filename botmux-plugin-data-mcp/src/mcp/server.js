@@ -1,3 +1,4 @@
+import { safeQuantitativeAudit } from '../result-agent/quantitative-audit.js';
 import { quantitativePolicyEnabled, assertQuantitativeSeal, appendQuantitativeStorageNotice } from '../result-agent/quantitative-verification.js';
 import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -724,10 +725,6 @@ async function runResultAgent(result, args, runtimeConfig, timeoutMs, modelCapac
   return authored;
 }
 
-function safeQuantitativeAudit(value) {
-  if (!['verified','partial','failed','not_applicable'].includes(value.numericStatus)) return {};
-  return { numericStatus:value.numericStatus, ...Object.fromEntries(['numericFacts','numericTables','numericCharts','numericUnverifiedFiles'].filter(key=>Number.isSafeInteger(value[key])&&value[key]>=0&&value[key]<=50000).map(key=>[key,value[key]])) };
-}
 
 function resultAgentAuditDetail(trace, result) {
   const detail = trace && typeof trace === 'object' && !Array.isArray(trace) ? trace : {};

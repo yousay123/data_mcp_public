@@ -25,6 +25,37 @@ def doc(**more):
     return dict(schema_version=1, markdown='观察如下。\n{{fact:peak}}',facts={'peak':fact(aggregate('max'))}, **more)
 
 class Kernel(unittest.TestCase):
+    def test_invalid_and_empty_candidates_fallback_only_after_repair(self):
+        for candidate in [None, {}, {'schema_version': 1, 'markdown': ''}, {'schema_version': 1, 'markdown': '999。'}, {'schema_version': 1, 'markdown': '{{fact:missing}}'}]:
+            self.assertEqual(evaluate(envelope, candidate)['status'], 'repair')
+            result = evaluate(envelope, candidate, True)
+            self.assertEqual(result['status'], 'partial')
+            self.assertIn('分析部分未能通过核验', result['markdown'])
+            self.assertIn('84.25', result['markdown'])
+            self.assertNotIn('999', result['markdown'])
+            self.assertEqual(result['table_count'], 1)
+    def test_source_fallback_preserves_types_escaping_and_completeness(self):
+        source = {'manifest': {'columns': ['id', 'note', 'amount'], 'truncated': True},
+                  'rows': [{'id': '0007', 'note': '[open](file:///no) | {{fact:bad}}', 'amount': '0.0100'}]}
+        result = evaluate(source, None, True)
+        self.assertIn('0007', result['markdown'])
+        self.assertIn('0.0100', result['markdown'])
+        self.assertNotIn('[open](', result['markdown'])
+        self.assertNotIn('{{fact:bad}}', result['markdown'])
+        self.assertIn('不能代表全量', result['markdown'])
+        self.assertFalse(result['source_complete'])
+    def test_source_fallback_is_bounded_without_cutting_a_cell(self):
+        source = {'manifest': {'columns': ['id', 'payload']},
+                  'rows': [{'id': str(i), 'payload': 'X' * 1000} for i in range(100)]}
+        result = evaluate(source, None, True)
+        self.assertLessEqual(len(result['markdown']), 50000)
+        self.assertIn('正文容量有限', result['markdown'])
+        self.assertIn('/ 100 行', result['markdown'])
+        self.assertNotIn('X' * 1001, result['markdown'])
+        huge = {'manifest': {'columns': ['payload']}, 'rows': [{'payload': 'X' * 60000}]}
+        self.assertIn('仅展示 0 / 1 行', evaluate(huge, None, True)['markdown'])
+        empty = {'manifest': {'columns': ['id']}, 'rows': []}
+        self.assertIn('未返回数据行', evaluate(empty, None, True)['markdown'])
     def setUp(self): self.e = Engine(envelope)
     def test_incomplete_source_never_certifies_facts_tables_or_chart_scope(self):
         import copy
@@ -92,7 +123,10 @@ class Kernel(unittest.TestCase):
         self.assertNotIn('1月', result['markdown'])
         self.assertEqual(result['fact_count'], 0)
         for text in ['999。', '999。!']:
-            with self.assertRaises(Invalid): evaluate(envelope, {'schema_version': 1, 'markdown': text}, True)
+            result = evaluate(envelope, {'schema_version': 1, 'markdown': text}, True)
+            self.assertEqual(result['status'], 'partial')
+            self.assertIn('分析部分未能通过核验', result['markdown'])
+            self.assertNotIn(text, result['markdown'])
 
     def test_partial_does_not_split_links_images_or_fences(self):
         trusted = 'https://example.test/resource123?version=456'

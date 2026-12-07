@@ -1,3 +1,4 @@
+import { safeNumericDrafts } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -44,10 +45,18 @@ export function assertQuantitativeSeal(authored) {
   }
 }
 
-export async function verifyQuantitativeCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [] }) {
+export async function verifyQuantitativeCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial' }) {
   if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
-  let parsed;
-  try { parsed = JSON.parse(candidate); } catch { parsed = null; }
+  let parsed, format = 'json';
+  const fence = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(candidate);
+  const text = fence ? fence[1] : candidate;
+  try { parsed = JSON.parse(text); if (fence) format = 'fenced_json'; }
+  catch {
+    // A malformed structured candidate is never reinterpreted as trusted facts.
+    // Ordinary prose still passes the exact same unbound-text/URL filter.
+    format = /^\s*[\[{]/.test(text) || fence ? 'invalid_json' : 'markdown';
+    parsed = format === 'markdown' ? { schema_version: 1, markdown: text } : null;
+  }
   const attachmentSnapshots = files.map(file => artifactSnapshot(file.path));
   const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
   const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: trustedResourceUrls });
@@ -75,9 +84,10 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     });
     child.stdin.end(request);
   });
+  const numericDrafts = safeNumericDrafts([{ stage: draftStage, format, status: result.status, reasons: result.errors }]);
   if (result.status === 'repair') {
     const error = new Error('result_agent_numeric_validation_failed');
-    error.numericFeedback = result.errors; error.numericCandidate = candidate;
+    error.numericFeedback = result.errors; error.numericCandidate = candidate; error.numericDrafts = numericDrafts;
     throw error;
   }
   if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
@@ -115,7 +125,7 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     }
     return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
       audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
-        numericCharts: generated.length, numericUnverifiedFiles: files.length } };
+        numericCharts: generated.length, numericUnverifiedFiles: files.length, numericDrafts } };
   } catch (error) {
     for (const file of generated) try { rmSync(file.path); } catch {}
     throw error;

@@ -1,3 +1,4 @@
+import { safeNumericDrafts } from './quantitative-audit.js';
 import { createQuantitativeTaskRunner } from './verification-repair.js';
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
 import { createHash } from 'node:crypto';
@@ -415,6 +416,7 @@ function combinedModelTrace(previous, next, repair = true) {
   return {
     ...Object.fromEntries(['tokenBudgetStatus','inputTokens','contextLimitTokens','tokenBudgetMargin'].filter(key=>previous[key]!==undefined).map(key=>[key,previous[key]])),
     ...next, ...usage, ...combineNativeTiming(previous,next),
+    numericDrafts: safeNumericDrafts([...(previous.numericDrafts || []), ...(next.numericDrafts || [])]),
     latencyMs: (previous.latencyMs || 0) + (next.latencyMs || 0),
     modelAttemptCount: (previous.modelAttemptCount || 0) + (next.modelAttemptCount || 0),
     modelRetriesUsed: (previous.modelRetriesUsed || 0) + (next.modelRetriesUsed || 0),

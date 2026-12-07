@@ -1,3 +1,4 @@
+import { safeQuantitativeAudit } from '../result-agent/quantitative-audit.js';
 import { safeAnalysisHelperUsage } from '../result-agent/analysis-helper-usage.js';
 import {safeStorageOutcome} from './storage-outcome.js';
 import { nativeTimingAudit } from '../result-agent/native-timing.js';
@@ -362,6 +363,8 @@ export class ResultStore {
       }
     }
     Object.assign(safeDetail, nativeTimingAudit(detail));
+    const numeric = safeQuantitativeAudit(detail);
+    if (numeric.numericStatus) safeDetail.numeric_verification = numeric;
     const planning = safePlanningAudit(detail);
     for(const [source,target]of [['resultTransferMode','result_transfer_mode'],['resultTransferRawBytes','result_transfer_raw_bytes'],['resultTransferPackedBytes','result_transfer_packed_bytes'],['storagePayloadBytes','storage_payload_bytes'],['storageLimitBytes','storage_limit_bytes']])if(planning[source]!==undefined)safeDetail[target]=planning[source];
     const failure=safeCompletenessFailure(detail.completenessFailure);if(failure)safeDetail.completeness_failure=failure;

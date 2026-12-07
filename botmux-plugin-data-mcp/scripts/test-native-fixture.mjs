@@ -12,9 +12,10 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  try{
   const text=p.params.input[0].text,raw=JSON.parse(fs.readFileSync('input.json','utf8'));
   const outputs=JSON.parse(text.match(/^Requested outputs: (.+)\\.$/m)[1]);
-  const request={rows:raw.rows,result_manifest:raw.manifest,requested_outputs:outputs,user_request:text.slice(text.lastIndexOf('User request: ')+14)};
+  const request={prompt:text,rows:raw.rows,result_manifest:raw.manifest,requested_outputs:outputs,user_request:text.slice(text.lastIndexOf('User request: ')+14)};
   let answer={markdown:'Purely synthetic native result.'};
   if(${JSON.stringify(controllerUrl||'')}){const response=await fetch(${JSON.stringify(controllerUrl||'')},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(request)});if(!response.ok)throw Error('synthetic_failure');answer=await response.json();}
+  if(answer.replyFile!==undefined)fs.writeFileSync('reply.md',answer.replyFile);
   for(const kind of outputs.filter(x=>['excel','pdf','document'].includes(x)))fs.writeFileSync('outputs/synthetic.'+({excel:'xlsx',pdf:'pdf',document:'txt'}[kind]),answer.fileContents?.[kind]??'SYNTHETIC_FILE_PLACEHOLDER');
   process.stdout.write(JSON.stringify({method:'item/completed',params:{item:{type:'agentMessage',text:answer.markdown}}})+'\\n');
   process.stdout.write(JSON.stringify({method:'turn/completed',params:{turn:{status:'completed'}}})+'\\n');

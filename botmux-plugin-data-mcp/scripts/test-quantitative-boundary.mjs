@@ -27,7 +27,16 @@ try {
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)}),/numeric_validation_failed/);
  const partial=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong),partial:true});
  assert(partial.markdown.includes('0.30'));assert(!partial.markdown.includes('999'));assert.equal(partial.quantitativeSeal.status,'partial');
- await assert.rejects(verifyQuantitativeCandidate({...args,candidate:'{}',partial:true}),/numeric_validation_failed/);
+ const fallback=await verifyQuantitativeCandidate({...args,candidate:'{}',partial:true,draftStage:'repair'});
+ assert.equal(fallback.quantitativeSeal.status,'partial');assert(fallback.markdown.includes('分析部分未能通过核验'));
+ assert(fallback.markdown.includes('0.10'));assert(fallback.markdown.includes('0.20'));assertQuantitativeSeal(fallback);
+ assert.deepEqual(fallback.audit.numericDrafts,[{stage:'repair',format:'json',status:'partial',reasons:[{kind:'candidate',code:'invalid_candidate'}]}]);
+ const fenced=await verifyQuantitativeCandidate({...args,candidate:'```json\n'+JSON.stringify(base)+'\n```'});
+ assert(fenced.markdown.includes('0.30'));assert.equal(fenced.audit.numericDrafts[0].format,'fenced_json');
+ const prose=await verifyQuantitativeCandidate({...args,candidate:'请核实口径。999。',partial:true});
+ assert(prose.markdown.includes('请核实口径'));assert(!prose.markdown.includes('999'));assert.equal(prose.audit.numericDrafts[0].format,'markdown');
+ const malformed=await verifyQuantitativeCandidate({...args,candidate:'{"markdown":',partial:true});
+ assert.equal(malformed.audit.numericDrafts[0].format,'invalid_json');assertQuantitativeSeal(malformed);
  const controller=new AbortController();controller.abort();
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),signal:controller.signal}),/timeout/);
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),deadlineMs:Date.now()-1}),/timeout/);

@@ -427,11 +427,11 @@ def narrative_segments(text, resource_urls):
     if start < len(text): yield text[start:]
 
 
-def evaluate(envelope, candidate, partial=False, resource_urls=()):
+def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     require(isinstance(candidate, dict) and candidate.get('schema_version') == 1)
     require(set(candidate) <= {'schema_version', 'markdown', 'facts', 'tables', 'charts'})
     text = candidate.get('markdown')
-    require(isinstance(text, str) and len(text) <= MAX_TEXT)
+    require(isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_TEXT)
     engine = Engine(envelope)
     values, errors, tables, charts = {}, [], {}, []
     for kind, definitions in [('fact', candidate.get('facts', {})), ('table', candidate.get('tables', {})), ('chart', candidate.get('charts', {}))]:
@@ -494,7 +494,8 @@ def evaluate(envelope, candidate, partial=False, resource_urls=()):
         # Valid independent facts survive even when embedded in a bad sentence.
         extras = [value for key, value in values.items() if key not in used]
         rendered = '\n\n'.join([part for part in [rendered, *extras] if part.strip()])
-        require(rendered.strip())
+        if not rendered.strip():
+            return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
         rendered += '\n\n部分内容未能核验，已省略；已保留可交付的说明和计算片段，自由解释不属于程序认证范围。'
     else:
         rendered = TOKEN.sub(substitute, text)
@@ -507,6 +508,56 @@ def evaluate(envelope, candidate, partial=False, resource_urls=()):
     return {'status': status, 'markdown': rendered, 'charts': charts, 'source_complete': not engine.incomplete,
             'policy': POLICY, 'fact_count': sum(k[0] == 'fact' for k in values),
             'table_count': sum(k[0] == 'table' for k in values), 'errors': errors}
+
+
+def source_fallback(envelope, errors):
+    """Bounded original-row display, never a model-selected aggregate or plan.
+
+    Keep complete cells and rows; disclose omitted rows/columns. Source escaping,
+    completeness semantics, final sealing and the host delivery path still apply.
+    """
+    engine = Engine(envelope)
+    source = engine.source
+    budget = MAX_TEXT - 2000
+    columns = []
+    for col in source.labels:
+        trial = render_table(Table([], source.labels, source.units, source.scope), columns + [col])
+        if len(trial) > budget // 2: break
+        columns.append(col)
+    lines = []
+    shown = 0
+    if columns:
+        header = render_table(Table([], source.labels, source.units, source.scope), columns)
+        lines = [header]
+        size = len(header)
+        for row in source.rows:
+            if (shown + 1) * len(columns) > MAX_CELLS: break
+            line = render_table(Table([row], source.labels, source.units, source.scope), columns).split('\n')[-1]
+            if size + len(line) + 1 > budget: break
+            lines.append(line)
+            size += len(line) + 1
+            shown += 1
+    omitted = shown < len(source.rows) or len(columns) < len(source.labels)
+    notice = '分析部分未能通过核验；以下由程序直接展示本次查询已返回的数据，不包含未通过的分析结论。'
+    if omitted:
+        notice += f'\n\n正文容量有限，仅展示 {shown} / {len(source.rows)} 行、{len(columns)} / {len(source.labels)} 列；未展示部分未作汇总，请缩小查询范围或使用现有 Excel 导出。'
+    if engine.incomplete:
+        notice += '\n\n结果不完整或完整性未确认；已返回行不能代表全量。'
+    if not source.rows:
+        notice += '\n\n本次查询未返回数据行。'
+    return {'status': 'partial', 'markdown': notice + ('\n\n' + '\n'.join(lines) if lines else ''),
+            'charts': [], 'source_complete': not engine.incomplete, 'policy': POLICY,
+            'fact_count': 0, 'table_count': 1 if columns else 0, 'errors': errors}
+
+
+def evaluate(envelope, candidate, partial=False, resource_urls=()):
+    try:
+        return evaluate_candidate(envelope, candidate, partial, resource_urls)
+    except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError, RecursionError):
+        errors = [{'kind': 'candidate', 'code': 'invalid_candidate'}]
+        if partial:
+            return source_fallback(envelope, errors)
+        return {'status': 'repair', 'errors': errors, 'policy': POLICY}
 
 
 def inspect_images(attachments):
