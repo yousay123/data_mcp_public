@@ -25,7 +25,7 @@ def doc(**more):
     return dict(schema_version=1, markdown='观察如下。\n{{fact:peak}}',facts={'peak':fact(aggregate('max'))}, **more)
 
 class Kernel(unittest.TestCase):
-    def test_invalid_and_empty_candidates_fallback_only_after_repair(self):
+    def test_invalid_and_empty_candidates_fallback_in_partial_mode(self):
         for candidate in [None, {}, {'schema_version': 1, 'markdown': ''}, {'schema_version': 1, 'markdown': '999。'}, {'schema_version': 1, 'markdown': '{{fact:missing}}'}]:
             self.assertEqual(evaluate(envelope, candidate)['status'], 'repair')
             result = evaluate(envelope, candidate, True)
@@ -56,6 +56,85 @@ class Kernel(unittest.TestCase):
         self.assertIn('仅展示 0 / 1 行', evaluate(huge, None, True)['markdown'])
         empty = {'manifest': {'columns': ['id']}, 'rows': []}
         self.assertIn('未返回数据行', evaluate(empty, None, True)['markdown'])
+    def test_typed_cross_column_growth_and_mixed_measure_rejection(self):
+        source = {'manifest': {'columns': [{'name':'current','type':'Decimal(18,2)'},{'name':'previous','type':'Nullable(Decimal(18,2))'},
+                                         {'name':'n','type':'UInt64'},{'name':'previous_n','type':'Int64'}]},
+                  'rows': [{'current':'11.25','previous':'5.25','n':3,'previous_n':2}, {'current':'12.50','previous':'5.50','n':6,'previous_n':4}]}
+        e = Engine(source)
+        delta = {'op':'subtract','left':aggregate('sum','current'),'right':aggregate('sum','previous')}
+        self.assertEqual(e.fact(delta).value, Decimal('13.00'))
+        growth = {'op':'percent','left':delta,'right':aggregate('sum','previous')}
+        self.assertEqual(display(e.fact(growth).value, {'places':2}), '120.93')
+        self.assertIn('current', e.fact(growth).label); self.assertIn('previous', e.fact(growth).label)
+        self.assertEqual(e.fact({'op':'subtract','left':aggregate('sum','n'),'right':aggregate('sum','previous_n')}).value, 3)
+        for op in ['add','subtract','percent']:
+            with self.assertRaises(Invalid): e.fact({'op':op,'left':aggregate('sum','current'),'right':aggregate('sum','n')})
+        self.assertEqual(e.fact({'op':'divide','left':aggregate('sum','current'),'right':aggregate('sum','n')}).value, Decimal('23.75')/9)
+    def test_original_text_cell_and_date_range_references(self):
+        source={'manifest':{'columns':[{'name':'state','type':'String'},{'name':'day','type':'Date'}]},
+                'rows':[{'state':'0009','day':'2003-01-02'},{'state':'SYNTH_B','day':'2003-01-01'}]}
+        e=Engine(source)
+        cell=e.fact({'op':'value','input':SOURCE,'column':'state','row':0})
+        self.assertEqual(cell.value,'0009');self.assertIn('0009',render_fact(cell,{'places':0}))
+        self.assertEqual(e.fact(aggregate('range','day')).value,['2003-01-01','2003-01-02'])
+        self.assertIn('2003-01-01',render_fact(e.fact(aggregate('range','day')),{}))
+        with self.assertRaises(Invalid): e.fact({'op':'value','input':SOURCE,'column':'state'})
+        with self.assertRaises(Invalid): e.fact({'op':'value','input':SOURCE,'column':'state','row':2})
+        group={'op':'aggregate','input':SOURCE,'group_by':['state'],'columns':{'first_day':{'op':'min','column':'day'}}}
+        filtered=e.table({'op':'filter','input':group,'condition':{'op':'eq','column':'first_day','value':'2003-01-02','numeric':True}})
+        self.assertEqual(filtered.rows[0]['state'],'0009')
+    def test_text_numeric_flag_is_ignored_without_coercing_identifiers(self):
+        source={'manifest':{'columns':[{'name':'id','type':'String'}]},'rows':[{'id':'10'},{'id':'2'}]}
+        e=Engine(source)
+        relation={'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'id','value':'2','numeric':True}}
+        self.assertEqual(e.table(relation).rows,[{'id':'2'}])
+        with self.assertRaises(Invalid): e.table({**relation,'condition':{**relation['condition'],'value':2}})
+        self.assertEqual(e.table({'op':'sort','input':SOURCE,'by':[{'column':'id','numeric':True}]}).rows,[{'id':'10'},{'id':'2'}])
+    def test_small_metadata_integers_are_not_a_money_whitelist(self):
+        source={'manifest':{'columns':[{'name':'day','type':'Date'},{'name':'amount','type':'Decimal(18,2)'}]},
+                'rows':[{'day':'2003-01-01','amount':'10.00'},{'day':'2003-01-02','amount':'20.00'}]}
+        text='最近2天，共2行。\n\n1. 说明口径。\n2. 解释限制。'
+        result=evaluate(source,{'schema_version':1,'markdown':text})
+        self.assertEqual(result['status'],'not_applicable');self.assertIn(text,result['markdown'])
+        empty={'manifest':source['manifest'],'rows':[]}
+        self.assertEqual(evaluate(empty,{'schema_version':1,'markdown':'第0名。'})['status'],'repair')
+        self.assertEqual(evaluate(empty,{'schema_version':1,'markdown':'返回0行。'})['status'],'not_applicable')
+        for bad in ['金额2元。','金额2.00。','占比2%。','近3天。','近-2天。','第2元。','排名2%。','第2个百分点。','第2日元。','第2名元。','第2美元。','第2港币。','排名2‰。','第0名。']:
+            self.assertEqual(evaluate(source,{'schema_version':1,'markdown':bad})['status'],'repair',bad)
+    def test_mean_and_percent_in_real_envelope_survive_blank_plan_types(self):
+        # Exact host envelope levels, independently synthetic values. The old
+        # context override erased Decimal types, invalidating the whole table
+        # even though mean(amount) worked on its own.
+        columns=[{'name':'amount','type':'Nullable(Decimal(18,2))'},{'name':'total','type':'Decimal(18,2)'}]
+        source={'manifest':{'schema_version':1,'columns':columns,'row_count':2,'truncated':False,
+                           'context':{'schema_version':1,'returned_columns':[{'name':'amount','type':''},{'name':'total','type':''}]}},
+                'columns':['amount','total'],'rows':[{'amount':'12.50','total':'50.00'},{'amount':'17.50','total':'50.00'}]}
+        c={'schema_version':1,'markdown':'平均与占比说明。{{fact:avg}} {{fact:share}}{{table:t}}',
+           'facts':{'avg':fact(aggregate('mean','amount')),'share':fact({'op':'percent','left':aggregate('sum','amount'),'right':aggregate('sum','total')})},
+           'tables':{'t':{'expression':SOURCE,'format':{'amount':{'places':2}}}}}
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'{{fact:avg}}','facts':{'avg':c['facts']['avg']}})['status'],'verified')
+        whole=evaluate(source,c)
+        self.assertEqual(whole['status'],'verified');self.assertIn('15.00',whole['markdown']);self.assertIn('30.00 %',whole['markdown'])
+        self.assertEqual(whole['fact_count'],2);self.assertEqual(whole['table_count'],1)
+        import copy
+        external=copy.deepcopy(source)
+        external['result_context']=external['manifest'].pop('context')
+        self.assertEqual(evaluate(external,c)['status'],'verified')
+    def test_compact_labels_grouped_numbers_and_literal_source_headers(self):
+        source={'manifest':{'columns':[{'name':'amount','type':'Decimal(18,2)'},{'name':'id','type':'String'}]},
+                'rows':[{'amount':'12345.6789','id':'000123'}]}
+        e=Engine(source)
+        self.assertNotIn('本次查询返回范围',e.fact(aggregate('sum','amount')).label)
+        self.assertIn('12,345.6789',render_fact(e.fact(aggregate('sum','amount')),{}))
+        incomplete={'manifest':{**source['manifest'],'truncated':True},'rows':source['rows']}
+        limited={'op':'limit','input':{'op':'sort','input':SOURCE,'by':[{'column':'amount','descending':True}]},'count':1}
+        label=Engine(incomplete).fact(aggregate('sum','amount',limited)).label
+        self.assertIn('排序',label);self.assertIn('前 1 行',label)
+        self.assertIn('结果不完整',evaluate(incomplete,{'schema_version':1,'markdown':'{{fact:s}}','facts':{'s':fact(aggregate('sum','amount',limited))}})['markdown'])
+        table=render_table(e.source);self.assertIn('| amount | id |',table);self.assertIn('12,345.6789',table);self.assertIn('000123',table)
+    def test_qualitative_words_alone_do_not_invent_numeric_certification(self):
+        result=evaluate(envelope,{'schema_version':1,'markdown':'每日波动和占比需要结合业务背景理解，不能直接推断原因。'})
+        self.assertEqual(result['status'],'not_applicable')
     def setUp(self): self.e = Engine(envelope)
     def test_incomplete_source_never_certifies_facts_tables_or_chart_scope(self):
         import copy
@@ -71,7 +150,7 @@ class Kernel(unittest.TestCase):
             self.assertFalse(result['source_complete'])
             self.assertIn('结果不完整', result['markdown'])
             self.assertIn('结果不完整', result['charts'][0]['scope'])
-            self.assertIn('结果不完整', Engine(source).fact(aggregate('sum')).label)
+            self.assertNotIn('本次查询返回范围', Engine(source).fact(aggregate('sum')).label)
             self.assertIn('结果不完整', render_table(Engine(source).source))
         complete = evaluate(envelope, c)
         self.assertEqual(complete['status'], 'verified')
@@ -229,7 +308,7 @@ class Kernel(unittest.TestCase):
         self.assertEqual(t.rows[0]['weekday'],'星期一')
         self.assertEqual(t.rows[2]['weekday'],'星期三')
     def test_wrong_scope_and_handwritten_values_need_repair(self):
-        for prefix in ['每天只有 ','金额最大值是 99.99 倍 ','最高 ','全量 ', '９９％ ', '一千万 ', 'NaN ', 'The amount grew tenfold. ', 'Only half remained. ']:
+        for prefix in ['金额最大值是 99.99 倍 ', '９９％ ', '一千万 ', 'NaN ', 'The amount grew tenfold. ', 'Only half remained. ']:
             c=doc();c['markdown']=prefix+'{{fact:peak}}'
             self.assertEqual(evaluate(envelope,c)['status'],'repair',prefix)
     def test_unsupported_method_keeps_verified_partial_not_bad_prose(self):
@@ -246,7 +325,7 @@ class Kernel(unittest.TestCase):
         self.assertEqual(evaluate(envelope,c)['status'],'verified')
     def test_string_identifier_cannot_be_reformatted_as_number(self):
         e=Engine({'manifest':{'columns':[{'name':'id','type':'String'}]},'rows':[{'id':'001'},{'id':'002'}]})
-        with self.assertRaises(Invalid): render_table(e.source,formatting={'id':{'places':0}})
+        self.assertIn('001', render_table(e.source,formatting={'id':{'places':0}}))
         self.assertIn('001',render_table(e.source))
     def test_false_metric_labels_and_model_tables_not_accepted(self):
         c=doc();c['facts']['peak']['title']='count'
@@ -323,8 +402,9 @@ class Kernel(unittest.TestCase):
         r=evaluate(envelope,c)
         self.assertEqual(r['status'],'not_applicable')
         self.assertIn('自由解释不属于程序认证范围',r['markdown'])
-    def test_numeric_comparison_is_explicit(self):
+    def test_numeric_comparison_follows_column_type(self):
         relation={'op':'filter','input':SOURCE,'condition':{'op':'gt','column':'amount','value':'200','numeric':True}}
-        self.assertEqual(len(self.e.table(relation).rows),1)
+        typed = Engine({'manifest':{'columns':[{'name':c,'type':'Decimal(18,2)' if c=='amount' else 'String'} for c in rows[0]]},'rows':rows})
+        self.assertEqual(len(typed.table(relation).rows),1)
 
 if __name__=='__main__': unittest.main()

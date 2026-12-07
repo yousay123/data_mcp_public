@@ -1,5 +1,4 @@
 import { quantitativeTestPython } from './quantitative-test-python.mjs';
-import { createQuantitativeTaskRunner } from '../src/result-agent/verification-repair.js';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, readdirSync, existsSync, rmSync, writeFileSync } from 'node:fs';
@@ -70,32 +69,6 @@ try {
  assert(existsSync(mark));writeFileSync(image,'not an image: amount=999999');writeFileSync(release,'go');
  await assert.rejects(pending,/numeric_artifact_changed/);
  assert(!readdirSync(race).some(name=>name.startsWith('result-agent-')),'late seal failure must clean generated chart');
- // Context fallback shares the same repair budget, rather than opening a
- // second pair of candidate/repair tasks after a context exception.
- const attempts=[];const originalDeadline=Date.now()+30000;
- const validation=()=>Object.assign(new Error('result_agent_numeric_validation_failed'),{numericCandidate:'private draft',numericFeedback:[],resultAgentAudit:{modelAttemptCount:1}});
- const runner=createQuantitativeTaskRunner({taskOptions:{numericVerification:true,taskId:randomUUID(),config:{deadlineMs:originalDeadline}},checkTime:()=>assert(Date.now()<originalDeadline),combineAudit:(a,b)=>({...a,...b}),runTask:async options=>{
-  attempts.push(options);
-  if(attempts.length===1)throw validation();
-  if(attempts.length===2)throw new Error('result_agent_context_budget_exceeded');
-  return {audit:{},markdown:'verified partial'};
- }});
- await assert.rejects(runner({}),/context_budget_exceeded/);
- await runner({contextEvidence:{}});
- assert.equal(attempts.length,3);assert(attempts[1].numericRepair);assert(attempts[2].numericRepair);
- assert(attempts.every(o=>o.config.deadlineMs===originalDeadline));
- let blockedAttempts=0;
- const blocked=createQuantitativeTaskRunner({taskOptions:{numericVerification:true},checkTime:()=>{},combineAudit:()=>({}),runTask:async()=>{blockedAttempts++;throw Object.assign(validation(),{resultAgentAudit:{hostToolEffectsPossible:true}})}});
- await assert.rejects(blocked({}),/numeric_validation_failed/);assert.equal(blockedAttempts,1);
- let limitedAttempts=0;
- const limited=createQuantitativeTaskRunner({taskOptions:{numericVerification:true},checkTime:()=>{},combineAudit:()=>({}),runTask:async()=>{
-  limitedAttempts++;if(limitedAttempts===2)throw new Error('result_agent_context_budget_exceeded');throw validation();
- }});
- await assert.rejects(limited({}),/context_budget_exceeded/);
- await assert.rejects(limited({contextEvidence:{}}),/numeric_validation_failed/);assert.equal(limitedAttempts,3);
- let expiredAttempts=0;
- const expired=createQuantitativeTaskRunner({taskOptions:{numericVerification:true},checkTime:()=>{throw new Error('result_agent_timeout')},combineAudit:()=>({}),runTask:async()=>{expiredAttempts++;throw validation();}});
- await assert.rejects(expired({}),/result_agent_timeout/);assert.equal(expiredAttempts,1);
  const failure=userFailureMarkdown({error_code:'result_agent_numeric_validation_failed'});
  assert(failure.includes('numeric_verification'));assert(!failure.includes('已完成核验'));
  console.log('numeric boundary: app/protection opt-in, independent Decimal, bounded partial/failure, deadline/cancel, trusted notice and file/body mutation passed');

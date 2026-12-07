@@ -250,6 +250,13 @@ export async function handleClaudeInference(payload, res, context) {
       ...(config.endpoint.protocol === 'https:' ? { servername: config.endpoint.hostname } : {}),
     }, response => {
       status = response.statusCode; measurement.firstByte();
+      if (status === 401 || status === 403) {
+        audit.httpStatus = status; audit.providerErrorCategory = 'authentication';
+        fail(new Error(`result_agent_http_${status}`)); finish('failed');
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'api_error', message: 'private_provider_rejected' } }));
+        response.on('error', () => {}); response.destroy(); return;
+      }
       if (status !== 200) {
         audit.httpStatus = status;
         Object.assign(audit, providerFailureDiagnostic('', status));
@@ -288,7 +295,7 @@ export async function handleClaudeInference(payload, res, context) {
     // Classify the timer's limiting budget, not just the wall clock: timers
     // may fire slightly early, which must never make an overall deadline local.
     const localDeadline = requestTimeoutMs < remainingMs;
-    timer = setTimeout(() => { fail(new Error(context.recoverableFailures && localDeadline && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
+    timer = setTimeout(() => { fail(new Error(status >= 400 && status < 500 && ![408,409,429].includes(status) ? `result_agent_http_${status}` : context.recoverableFailures && localDeadline && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
       Math.max(1, Math.min(requestTimeoutMs, remainingMs)));
     upstream.on('error', () => { if (abortResponse) abortResponse(); else reject(); });
     // ClientRequest can close BEFORE IncomingMessage emits aborted/error.

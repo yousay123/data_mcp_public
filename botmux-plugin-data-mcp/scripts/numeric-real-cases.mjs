@@ -19,15 +19,15 @@ export const numericRealCases=[
 ];
 export function acceptanceRecord(id,result,error,elapsedMs) {
  const audit=result?.audit||error?.resultAgentAudit||{};
- const first=audit.numericDrafts?.find(d=>d.stage==='initial');
+ const first=audit.numericDrafts?.find(d=>d.stage==='initial'&&d.format!=='unavailable');
  const completed=!!result;
  const failureCodes=new Set(['result_agent_claude_inference_failed','result_agent_model_request_failed','result_agent_model_request_timeout',
   'result_agent_timeout','result_agent_numeric_validation_failed','result_agent_context_budget_exceeded','result_agent_cli_turn_failed',
   'result_agent_cli_snapshot_failed','result_agent_parent_disconnected','result_agent_token_budget_unavailable','result_agent_numeric_verifier_failed']);
  return {case:id,completed,elapsedMs,firstDraftSeen:!!first,
-  firstDraftAccepted:first?['verified','partial','not_applicable'].includes(first.status):null,
+  firstDraftAccepted:first?['verified','partial','not_applicable'].includes(first.status)&&!first.reasons?.length:null,
   modelRepairCount:Number.isSafeInteger(audit.modelRepairCount)?audit.modelRepairCount:0,
-  programRecovery:!!audit.numericRepairFailure,
+  programRecovery:!!audit.numericModelFailure,
   tableFallback:result?.markdown?.includes('分析部分未能通过核验')===true,
   failureCardExpected:!completed, failureCode:completed?null:failureCodes.has(error?.message)?error.message:'other',
   modelRequests:Number.isSafeInteger(audit.modelAttemptCount)?audit.modelAttemptCount:0,

@@ -1,13 +1,13 @@
 // Fixed enums only: model-written ids, labels and error bodies never enter audit.
 const statuses = new Set(['verified', 'partial', 'failed', 'not_applicable']);
-const kinds = new Set(['candidate', 'narrative', 'fact', 'table', 'chart']);
+const kinds = new Set(['candidate', 'narrative', 'fact', 'table', 'chart', 'model']);
 const codes = new Set(['invalid_candidate', 'unbound_quantitative_text', 'missing_reference',
-  'unsupported_or_invalid_definition', 'chart_render_unavailable', 'no_deliverable_content']);
+  'unsupported_or_invalid_definition', 'chart_render_unavailable', 'no_deliverable_content', 'model_request_failed', 'model_request_timeout', 'overall_timeout', 'cancelled', 'parent_disconnected', 'inference_failed', 'verifier_failed', 'output_rejected', 'authentication_failed']);
 export function safeNumericDrafts(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 4).flatMap(entry => {
     if (!entry || !['initial', 'repair', 'fallback'].includes(entry.stage)
-      || !['json', 'fenced_json', 'markdown', 'invalid_json'].includes(entry.format)
+      || !['json', 'fenced_json', 'markdown', 'invalid_json', 'unavailable'].includes(entry.format)
       || !['repair', ...statuses].includes(entry.status)) return [];
     const reasons = Array.isArray(entry.reasons) ? entry.reasons.slice(0, 16).flatMap(reason =>
       reason && kinds.has(reason.kind) && codes.has(reason.code) ? [{ kind: reason.kind, code: reason.code }] : []) : [];
@@ -20,8 +20,8 @@ export function safeQuantitativeAudit(value) {
     ...Object.fromEntries(['numericFacts', 'numericTables', 'numericCharts', 'numericUnverifiedFiles']
       .filter(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000).map(key => [key, value[key]])),
     numericDrafts: safeNumericDrafts(value.numericDrafts),
-    ...(['result_agent_model_request_failed', 'result_agent_model_request_timeout'].includes(value.numericRepairFailure)
-      ? { numericRepairFailure: value.numericRepairFailure } : {}) };
+    ...(['result_agent_model_request_failed', 'result_agent_model_request_timeout'].includes(value.numericModelFailure)
+      ? { numericModelFailure: value.numericModelFailure } : {}) };
 }
 export function combineQuantitativeAudit(previous, next) {
   return safeQuantitativeAudit({ ...previous, ...next,

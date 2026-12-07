@@ -1,5 +1,5 @@
 import { combineQuantitativeAudit } from './quantitative-audit.js';
-import { createQuantitativeTaskRunner } from './verification-repair.js';
+import { createQuantitativeTaskRunner } from './quantitative-task.js';
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
 import { createHash } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
@@ -408,7 +408,7 @@ function normalizedOutputs(requestedOutputs) {
   return outputs;
 }
 
-function combinedModelTrace(previous, next, repair = true) {
+function combinedModelTrace(previous, next, repair = false) {
   const usage = Object.fromEntries(['promptTokens', 'cachedPromptTokens', 'completionTokens', 'reasoningTokens'].flatMap(key => (
     Number.isSafeInteger(previous[key]) || Number.isSafeInteger(next[key])
       ? [[key, (previous[key] || 0) + (next[key] || 0)]] : []

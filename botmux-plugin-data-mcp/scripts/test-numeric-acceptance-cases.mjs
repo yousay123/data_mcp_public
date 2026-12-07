@@ -11,9 +11,14 @@ for(const item of numericRealCases.filter(c=>c.expected.amountTotal)) {
 }
 const accepted=acceptanceRecord('daily',{audit:{numericDrafts:[{stage:'initial',status:'verified'}],numericStatus:'verified'}},null,1);
 assert.equal(accepted.firstDraftAccepted,true);assert.equal(accepted.failureCardExpected,false);
+const partial=reason=>acceptanceRecord('daily',{audit:{numericDrafts:[{stage:'initial',format:'json',status:'partial',reasons:reason?[{kind:'narrative',code:'unbound_quantitative_text'}]:[]}],numericStatus:'partial'}},null,1);
+assert.equal(partial(true).firstDraftAccepted,false,'filtered invalid content is not first-draft acceptance');
+assert.equal(partial(false).firstDraftAccepted,true,'source incompleteness alone does not invalidate the draft');
+const noDraft=acceptanceRecord('daily',null,{resultAgentAudit:{numericDrafts:[{stage:'initial',format:'unavailable',status:'failed'}]}},1);
+assert.equal(noDraft.firstDraftSeen,false);assert.equal(noDraft.firstDraftAccepted,null);
 const unavailable=acceptanceRecord('daily',null,{resultAgentAudit:{}},2);
 assert.equal(unavailable.failureCode,'other');assert.equal(unavailable.firstDraftAccepted,null);assert.equal(unavailable.firstDraftSeen,false);assert.equal(unavailable.failureCardExpected,true);
-const recovered=acceptanceRecord('daily',{markdown:'分析部分未能通过核验',audit:{numericRepairFailure:'result_agent_model_request_failed',modelRepairCount:1,numericDrafts:[{stage:'initial',status:'repair'}],numericStatus:'partial'}},null,3);
-assert.equal(recovered.firstDraftAccepted,false);assert(recovered.programRecovery);assert(recovered.tableFallback);assert.equal(recovered.modelRepairCount,1);
+const recovered=acceptanceRecord('daily',{markdown:'分析部分未能通过核验',audit:{numericModelFailure:'result_agent_model_request_failed',modelRepairCount:0,numericDrafts:[{stage:'initial',status:'repair'}],numericStatus:'partial'}},null,3);
+assert.equal(recovered.firstDraftAccepted,false);assert(recovered.programRecovery);assert(recovered.tableFallback);assert.equal(recovered.modelRepairCount,0);
 assert.equal(acceptanceRecord('daily',null,new Error('PRIVATE_ARBITRARY_ERROR_TEXT'),1).failureCode,'other');
 console.log('real acceptance case definitions and report classification passed; NO real model was invoked by this unit test');

@@ -32,11 +32,11 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(['repair','repair_crash'].includes(mode)&&calls===1||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
+ if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
  if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='999。';}
  if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
  const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
- res.end(JSON.stringify(mode==='repair_crash'&&calls===2?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -59,13 +59,13 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','repair','partial','qualitative','fail','markdown','broken','fenced','empty','repair_crash']){
+ for(mode of ['good','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;
   assert(delivery,'failure or result must be handed to the existing user-visible host path');
-  if(mode==='repair_crash'){
+  if(mode==='cli_crash'){
    assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
   }else if(mode==='fail'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));assert(delivery.markdown.includes('3.20'));assert(!delivery.markdown.includes('999'));
@@ -81,7 +81,7 @@ try{
 
   }
   assert.equal(queryCalls-before,1,'repair must not requery');
-  assert.equal(calls,['good','fenced'].includes(mode)?1:2,'exactly one optional repair, no retry loop');
+  assert.equal(calls,1,'exactly one draft, no numeric rewrite');
  }
  mode='good';calls=0;const before=queryCalls;
  const continued=await run('continue_query_result_for_user');
@@ -93,8 +93,8 @@ try{
   const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('amount 合计'));
   const traces=text.trim().split('\n').map(JSON.parse).filter(e=>e.numeric_verification?.numericDrafts?.length).map(e=>e.numeric_verification);
   assert(traces.length,'numeric draft diagnostics must persist into the host audit');
-  assert(traces.some(e=>e.numericDrafts.length===2&&e.numericDrafts[0].status==='repair'&&e.numericDrafts[1].stage==='repair'));
-  assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='unbound_quantitative_text')),'repair crash must retain initial diagnostics in actual runtime/store');
+  assert(traces.every(e=>e.numericDrafts.every(d=>d.stage!=='repair')),'no model rewrite stage');
+  assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='inference_failed')),'CLI failure must retain unavailable-draft diagnostics in actual runtime/store');
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='unbound_quantitative_text'))));
   assert(!JSON.stringify(traces).includes('private'));assert(!JSON.stringify(traces).includes('5.30'));
@@ -104,5 +104,5 @@ try{
  assert(!JSON.stringify(safe).includes(sentinel));assert.equal(safe.numericDrafts[0].reasons.length,1);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:sentinel,format:'json',status:'repair'}]}).numericDrafts.length,0);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:Array(30).fill(safe.numericDrafts[0])}).numericDrafts.length,4);
- console.log('numeric MCP: original+one repair, partial/failure host cards, no extra SQL, follow-up and receipt/audit isolation passed');
+ console.log('numeric MCP: single draft, partial/failure host cards, no extra SQL, follow-up and receipt/audit isolation passed');
 }finally{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}
