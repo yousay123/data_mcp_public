@@ -30,6 +30,8 @@ class Value:
     unit: str = ''
     text: bool = False
     shown_unit: str = None
+    places: int = None
+    scopes: tuple = ()
 
 @dataclass
 class Table:
@@ -39,6 +41,8 @@ class Table:
     scope: str = '本次查询返回范围'
     numeric: set = field(default_factory=set)
     kinds: dict = field(default_factory=dict)
+    places: dict = field(default_factory=dict)
+    filters: tuple = ()
 
 
 def require(ok):
@@ -169,6 +173,7 @@ class Engine:
         self.date_units = {units[k] for k,t in declared.items()
                            if re.fullmatch(r'(?:Nullable\(|LowCardinality\()*(?:Date|Date32)\)*', str(t).strip(), re.I)}
         self.cross_units = False
+        self.source_places = {k: min(12, int(match[1])) for k,t in declared.items() if (match := re.search(r'(?:Decimal(?:32|64|128|256)?|NUMERIC)\(\s*(?:\d+\s*,\s*)?(\d+)\s*\)', str(t), re.I))}
         kinds = {}
         for k in names:
             t = declared.get(k, '')
@@ -201,7 +206,7 @@ class Engine:
             # Predicate is independently applied; its precise meaning is kept
             # on all resulting facts/tables rather than called "all data".
             scope = parent.scope + '，筛选：' + self.describe_predicate(cond, parent)
-            return Table([r for r in parent.rows if self.predicate(cond, r, parent)], parent.labels, parent.units, scope, parent.numeric, parent.kinds)
+            return Table([r for r in parent.rows if self.predicate(cond, r, parent)], parent.labels, parent.units, scope, parent.numeric, parent.kinds, parent.places, parent.filters + (self.describe_predicate(cond, parent),))
         if op == 'select':
             definitions = expr['columns']
             require(isinstance(definitions, dict) and definitions)
@@ -214,7 +219,8 @@ class Engine:
             for row in parent.rows:
                 rows.append({key: self.scalar(val, row, parent).value for key, val in definitions.items()})
             numeric = {k for k,e in definitions.items() if e.get('op') not in ('weekday','field') or e.get('op')=='field' and e.get('column') in parent.numeric}
-            return Table(rows, labels, units, parent.scope, numeric, {k: parent.kinds.get(e.get('column'), set()) if e.get('op') == 'field' else {'string'} if e.get('op') == 'weekday' else {'number'} for k,e in definitions.items()})
+            return Table(rows, labels, units, parent.scope, numeric, {k: parent.kinds.get(e.get('column'), set()) if e.get('op') == 'field' else {'string'} if e.get('op') == 'weekday' else {'number'} for k,e in definitions.items()},
+                         {k:places for k,e in definitions.items() if (places := self.scalar_places(e, parent)) is not None}, parent.filters)
         if op == 'aggregate':
             groups = expr.get('group_by', [])
             definitions = expr['columns']
@@ -237,7 +243,7 @@ class Engine:
             for bucket in buckets.values():
                 result = {g: bucket[0][g] for g in groups}
                 for key, definition in definitions.items():
-                    result[key] = self.aggregate(definition, Table(bucket, parent.labels, parent.units, parent.scope, parent.numeric, parent.kinds)).value
+                    result[key] = self.aggregate(definition, Table(bucket, parent.labels, parent.units, parent.scope, parent.numeric, parent.kinds, parent.places, parent.filters)).value
                 rows.append(result)
             computed_numeric = {k for k,d in definitions.items() if d['op'] in ('sum','count','count_distinct','mean')
                                 or d.get('column') in parent.numeric or self.unit_families.get(units[k]) != 'text'
@@ -246,7 +252,10 @@ class Engine:
             kinds.update({k: {'number'} if k in computed_numeric else {literal_kind(r[k]) for r in rows if r[k] is not None}
                           or parent.kinds.get(d.get('column'), set()) for k,d in definitions.items()})
             return Table(rows, labels, units, parent.scope + ('，按 ' + '、'.join(parent.labels[g] for g in groups) + ' 分组' if groups else ''),
-                         {k for k in groups if k in parent.numeric} | computed_numeric, kinds)
+                         {k for k in groups if k in parent.numeric} | computed_numeric, kinds,
+                         {**{k:parent.places[k] for k in groups if k in parent.places},
+                          **{k:max(2, parent.places.get(d.get('column'), self.source_places.get(d.get('column'), 2))) if d['op'] == 'mean' else parent.places[d['column']]
+                             for k,d in definitions.items() if d['op'] == 'mean' or d.get('column') in parent.places}}, parent.filters)
         if op == 'sort':
             cols = expr['by']
             require(isinstance(cols, list) and cols)
@@ -261,11 +270,11 @@ class Engine:
                 numeric = col in parent.numeric or item.get('numeric') is True and parent.kinds.get(col) != {'string'}
                 rows = sorted(present, key=lambda r: number(r[col]) if numeric else r[col], reverse=item.get('descending', False)) + empty
             scope=parent.scope+'，排序：'+'、'.join(parent.labels[i['column']]+(' 按数值' if i['column'] in parent.numeric or i.get('numeric') and parent.kinds.get(i['column']) != {'string'} else ' 按原始值')+(' 降序' if i.get('descending') else ' 升序') for i in cols)
-            return Table(rows, parent.labels, parent.units, scope, parent.numeric, parent.kinds)
+            return Table(rows, parent.labels, parent.units, scope, parent.numeric, parent.kinds, parent.places, parent.filters)
         if op == 'limit':
             n = expr['count']
             require(type(n) is int and 0 < n <= MAX_CELLS)
-            return Table(parent.rows[:n], parent.labels, parent.units, parent.scope + f'，取当前顺序前 {n} 行', parent.numeric, parent.kinds)
+            return Table(parent.rows[:n], parent.labels, parent.units, parent.scope + f'，取当前顺序前 {n} 行', parent.numeric, parent.kinds, parent.places, parent.filters)
         raise Invalid('unsupported_relation')
 
     def describe_predicate(self, e, table):
@@ -339,7 +348,11 @@ class Engine:
             index = e.get('row', 0)
             require(type(index) is int and 0 <= index < len(table.rows))
             require('row' in e or len(table.rows) == 1)
-            return Value(table.rows[index][col], f'第 {index+1} 行 ' + label, unit, col not in table.numeric)
+            dimensions = e.get('dimensions', [k for k in table.labels if k != col and k not in table.numeric][:3])
+            require(isinstance(dimensions, list) and len(dimensions) == len(set(dimensions)) and all(k in table.labels and k != col for k in dimensions))
+            context = '、'.join(table.labels[k] + '=' + plain(table.rows[index][k]) for k in dimensions)
+            return Value(table.rows[index][col], (context + ' · ' if context else f'第 {index+1} 行 ') + label, unit, col not in table.numeric,
+                         places=table.places.get(col), scopes=(table.scope + f'，当前顺序第 {index+1} 行',))
         raw = [r[col] for r in table.rows if r[col] is not None]
         if op == 'count_distinct':
             return Value(Decimal(len(set(number(v) if col in table.numeric else json.dumps(v, default=plain, ensure_ascii=False, sort_keys=True) for v in raw))), label, unit)
@@ -363,7 +376,14 @@ class Engine:
             matches = [{table.labels[k]: r[k] for k in dimensions} for r in table.rows if r[col] is not None and number(r[col]) == target]
             value = {'value': target, 'dimensions': matches}
         if len(raw) != len(table.rows): label += '（忽略空值）'
-        return Value(value, label, unit, text_values)
+        return Value(value, label, unit, text_values, places=max(2, table.places.get(col, self.source_places.get(col, 2))) if op == 'mean' else table.places.get(col))
+
+    def scalar_places(self, e, table):
+        if e['op'] == 'field': return table.places.get(e['column'])
+        if e['op'] == 'weekday': return None
+        if e['op'] in ('divide','percent'): return 2
+        places = [self.scalar_places(e[key], table) for key in ('left','right')]
+        return max(p for p in places if p is not None) if any(p is not None for p in places) else None
 
     def scalar_metadata(self, e, table):
         require(isinstance(e, dict))
@@ -427,12 +447,14 @@ class Engine:
             with localcontext() as ctx:
                 ctx.prec = arithmetic_precision([x, y], op == 'multiply')
                 value = {'add': lambda: x+y, 'subtract': lambda: x-y, 'multiply': lambda: x*y}[op]()
-        return Value(value, label, unit, shown_unit=self.unit_display.get(unit))
+        places = 2 if op in ('divide','percent') else max(v for v in [a.places,b.places] if v is not None) if a.places is not None or b.places is not None else None
+        scopes = a.scopes if a.scopes == b.scopes else tuple('左项：' + scope for scope in a.scopes) + tuple('右项：' + scope for scope in b.scopes)
+        return Value(value, label, unit, shown_unit=self.unit_display.get(unit), places=places, scopes=scopes)
 
     def scalar(self, e, row, table):
         if e['op'] == 'field':
             col = e['column']; require(col in table.labels)
-            return Value(row[col], table.labels[col], table.units[col], self.unit_families.get(table.units[col]) == 'text')
+            return Value(row[col], table.labels[col], table.units[col], self.unit_families.get(table.units[col]) == 'text', places=table.places.get(col))
         if e['op'] == 'weekday':
             col = e['column']; require(col in table.labels)
             day = datetime.date.fromisoformat(row[col])
@@ -447,8 +469,8 @@ class Engine:
             return self.binary(op, self.fact(e['left']), self.fact(e['right']))
         table = self.table(e['input'])
         val = self.aggregate(e, table)
-        scope = table.scope.removeprefix(self.source.scope).lstrip('，')
-        return Value(val.value, (scope + '：' if scope else '') + val.label, val.unit, val.text, self.unit_display.get(val.unit))
+        qualifier = '、'.join(table.filters).replace('（按原始类型）','').replace('（按数值）','')
+        return Value(val.value, (qualifier + ' · ' if qualifier else '') + val.label, val.unit, val.text, self.unit_display.get(val.unit), val.places, val.scopes or (table.scope,))
 
 
 def display(val, formatting=None):
@@ -467,6 +489,8 @@ def display(val, formatting=None):
 
 
 def render_fact(value, formatting):
+    formatting = dict(formatting or {})
+    if formatting.get('places') is None and value.places is not None: formatting['places'] = value.places
     v = value.value
     if v is None:
         rendered = '空值'
@@ -481,20 +505,50 @@ def render_fact(value, formatting):
     return clean(value.label) + '：' + rendered + (' ' + clean(unit) if unit else '')
 
 
-def render_table(table, columns=None, formatting=None):
+def render_table(table, columns=None, formatting=None, *, max_chars=MAX_TEXT, include_scope=True, stats=None):
     columns = columns or list(table.labels)
     require(isinstance(columns, list) and columns and len(columns) == len(set(columns)) and all(c in table.labels for c in columns))
-    require(len(table.rows) * len(columns) <= MAX_CELLS)
     formatting = formatting or {}
-    require(set(formatting) <= set(columns))
+    require(isinstance(formatting, dict) and set(formatting) <= set(columns))
+    for settings in formatting.values():
+        require(isinstance(settings, dict) and set(settings) <= {'places','scale'})
+        require(settings.get('scale','raw') in ('raw','K','M','万','亿'))
+        require(settings.get('places') is None or type(settings['places']) is int and 0 <= settings['places'] <= 12)
     def cell(v, col):
         if v is None: return '空值'
-        # Source-typed numeric cells are formatted. Identifiers
-        # remain strings (including leading zeroes and very long integers).
-        return clean(display(v, formatting.get(col))) if col in table.numeric else clean(plain(v))
-    headers = [table.labels[k] + ('（' + table.units[k] + '）' if table.units[k] and not table.units[k].startswith('原字段单位：') else '') for k in columns]
-    lines = ['> ' + clean(table.scope), '', '| ' + ' | '.join(clean(h) for h in headers) + ' |', '| ' + ' | '.join('---' for _ in columns) + ' |']
-    lines += ['| ' + ' | '.join(cell(row[c], c) for c in columns) + ' |' for row in table.rows]
+        settings = dict(formatting.get(col, {}))
+        if settings.get('places') is None and col in table.places: settings['places'] = table.places[col]
+        return clean(display(v, settings)) if col in table.numeric else clean(plain(v))
+    # Validate requested typed cells inside the definition's error boundary,
+    # including rows later omitted by presentation capacity.
+    for col in columns:
+        if col in table.numeric:
+            for row in table.rows:
+                if row[col] is not None: number(row[col])
+    def heading(cols):
+        headers = [table.labels[k] + ('（' + table.units[k] + '）' if table.units[k] and not table.units[k].startswith('原字段单位：') else '') for k in cols]
+        return ('> ' + clean(table.scope) + '\n\n' if include_scope else '') + '| ' + ' | '.join(clean(h) for h in headers) + ' |\n| ' + ' | '.join('---' for _ in cols) + ' |'
+    # Reserve room for a truthful omission notice. Never cut an individual cell,
+    # row, or Markdown header and never invalidate unrelated prose or facts.
+    budget = max(0, max_chars - 160)
+    shown_columns = []
+    for col in columns:
+        if len(heading(shown_columns + [col])) > budget: break
+        shown_columns.append(col)
+    lines = [heading(shown_columns)] if shown_columns else []
+    size, shown = sum(map(len, lines)), 0
+    if shown_columns:
+        for row in table.rows:
+            if (shown + 1) * len(shown_columns) > MAX_CELLS: break
+            line = '| ' + ' | '.join(cell(row[c], c) for c in shown_columns) + ' |'
+            if size + len(line) + 1 > budget: break
+            lines.append(line); size += len(line) + 1; shown += 1
+    omitted = shown < len(table.rows) or len(shown_columns) < len(columns)
+    if stats is not None: stats.update(omitted=omitted)
+    if omitted:
+        notice = f'正文容量有限，表格仅展示 {shown} / {len(table.rows)} 行、{len(shown_columns)} / {len(columns)} 列；其余内容未展示，不能从展示部分推断全量。'
+        if len(notice) + 2 > max_chars: return '> 表格因正文容量限制未展示。'
+        lines += ['', '> ' + notice]
     return '\n'.join(lines)
 
 
@@ -504,7 +558,7 @@ NUMERIC = re.compile(r'[\d]|(?:[〇零一二三四五六七八九十百千万亿
 TOKEN = re.compile(r'\{\{(fact|table|chart):([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}')
 
 
-def narrative_segments(text, resource_urls):
+def narrative_segments(text, resource_urls, split_blocks=()):
     """Conservative sentence boundaries outside Markdown nodes and URLs.
 
     Keep bracket/parenthesis and code spans intact so punctuation in a link,
@@ -519,6 +573,12 @@ def narrative_segments(text, resource_urls):
         url = re.match(r'https?://[^\s<>"`\\\])}。；！？]+', text[i:], re.I)
         if url:
             i += len(url[0]); continue
+        block = TOKEN.match(text, i)
+        if block and (block[1],block[2]) in split_blocks and not (ticks or brackets or parentheses):
+            if start < i: yield text[start:i]
+            yield block[0]
+            i = block.end(); start = i
+            continue
         char = text[i]
         if char == '\\':
             i += 2; continue
@@ -543,8 +603,9 @@ def narrative_segments(text, resource_urls):
             elif char == '(': parentheses += 1
             elif char == ')': parentheses = max(0, parentheses - 1)
             boundary = char in '。！？?；;' or char == '!' and text[i:i+2] != '!['
-            boundary |= char == '.' and i+1 < len(text) and text[i+1].isspace()
-            boundary |= text[i:i+2] == '\n\n'
+            ordered_prefix = char == '.' and re.fullmatch(r'[ \t]*\d{1,4}', text[text.rfind('\n', 0, i)+1:i])
+            boundary |= char == '.' and i+1 < len(text) and text[i+1].isspace() and not ordered_prefix
+            boundary |= char == '\n'
             if boundary and not brackets and not parentheses:
                 yield text[start:i+1]
                 start = i+1
@@ -570,9 +631,11 @@ def mask_structural_integers(text, counts):
     text = re.sub(r'本次查询返回(?P<n>\d{1,4})\s*行(?![A-Za-z0-9_.元%％])', supported, text)
     text = re.sub(r'本次查询有记录的?\s*(?P<n>\d{1,4})\s*天(?![A-Za-z0-9_.元%％])',
                   lambda m: '有记录的日期数' if int(m['n']) in counts['days'] else m[0], text)
-    ordinals = [int(m[1]) for m in re.finditer(r'^\s*(\d{1,4})[.)、]\s+', text, re.M)]
+    text = re.sub(r'((?:最[高低大小多少早晚]|每|某|这|那)的?)一天', r'\1日期', text)
+    ordinals = counts.get('ordinals')
+    if ordinals is None: ordinals = [int(m[1]) for m in re.finditer(r'^\s*(\d{1,4})[.)、]\s+', text, re.M)]
     if ordinals == list(range(1, len(ordinals)+1)):
-        text = re.sub(r'(?m)^(\s*)\d{1,4}[.)、]\s+', r'\1序号 ', text)
+        text = re.sub(r'(?m)^(\s*)(\d{1,4})[.)、]\s+', lambda m: m[1] + '序号 ' if int(m[2]) in ordinals else m[0], text)
     return text
 
 
@@ -582,21 +645,30 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     text = candidate.get('markdown')
     require(isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_TEXT)
     engine = Engine(envelope)
-    values, errors, tables, charts = {}, [], {}, []
+    values, errors, tables, charts, scopes, percent_facts, uncertain_keys = {}, [], {}, [], {}, set(), set()
     for kind, definitions in [('fact', candidate.get('facts', {})), ('table', candidate.get('tables', {})), ('chart', candidate.get('charts', {}))]:
         require(isinstance(definitions, dict) and len(definitions) <= 128)
         for key, definition in definitions.items():
             safe_id(key)
             try:
                 require(isinstance(definition, dict))
+                engine.cross_units = False
                 if kind == 'fact':
                     require(set(definition) <= {'expression', 'format'})
-                    values[(kind, key)] = render_fact(engine.fact(definition['expression']), definition.get('format', {}))
+                    value = engine.fact(definition['expression'])
+                    values[(kind, key)] = render_fact(value, definition.get('format', {}))
+                    scopes[(kind, key)] = value.scopes
+                    if value.unit == '%': percent_facts.add(key)
                 else:
                     allowed = {'expression', 'columns', 'format'} if kind == 'table' else {'expression', 'x', 'series'}
                     require(set(definition) <= allowed)
                     table = engine.table(definition['expression'])
-                    if kind == 'table': values[(kind, key)] = render_table(table, definition.get('columns'), definition.get('format'))
+                    if kind == 'table':
+                        # Validate independently before choosing a body budget.
+                        render_table(table, definition.get('columns'), definition.get('format'), max_chars=0, include_scope=False)
+                        tables[(kind,key)] = (table, definition.get('columns'), definition.get('format'))
+                        values[(kind,key)] = ''
+                        scopes[(kind,key)] = (table.scope,)
                     else:
                         # The trusted caller renders these validated bindings;
                         # model-written titles, axis units and labels aren't used.
@@ -611,9 +683,15 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
                         # grouping determines axes; unknown units use separate axes.
                         charts.append({'id': key, 'scope': table.scope, 'labels': table.labels, 'units': table.units, 'rows': table.rows, 'x': x, 'series': series})
                         values[(kind, key)] = '{{verified_chart:' + key + '}}'
+                        scopes[(kind,key)] = (table.scope,)
+                if engine.cross_units: uncertain_keys.add((kind,key))
             except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError):
                 errors.append({'kind': kind, 'id': key, 'code': 'unsupported_or_invalid_definition'})
+    # The program already supplies the percentage unit; an adjacent copied
+    # suffix has no independent data meaning and is removed before substitution.
+    text = re.sub(r'(\{\{fact:([a-zA-Z][a-zA-Z0-9_]{0,63})\}\})[ \t]*[%％]+', lambda m: m[1] if m[2] in percent_facts else m[0], text)
     counts = narrative_integer_values(engine)
+    counts['ordinals'] = [int(m[1]) for m in re.finditer(r'^\s*(\d{1,4})[.)、]\s+', text, re.M)]
     def unsafe(segment):
         rest = TOKEN.sub('', segment)
         for resource in resource_urls: require(isinstance(resource, str))
@@ -630,37 +708,82 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         errors.append({'kind': 'narrative', 'code': 'missing_reference'})
     if errors and not partial:
         return {'status': 'repair', 'errors': errors, 'policy': POLICY}
-    used = set()
-    def substitute(match):
-        key = (match[1], match[2]); used.add(key)
-        value = values[key]
-        return value if match[1] == 'fact' else '\n\n' + value + '\n\n'
     if errors:
-        # Keep independent safe sentences/paragraphs, not the rejected claim's
-        # numerical fragment. A period inside a decimal is not a sentence break.
-        segments = narrative_segments(text, resource_urls)
+        invalid_blocks = {(m[1],m[2]) for m in TOKEN.finditer(text) if m[1] in ('table','chart') and (m[1],m[2]) not in values}
+        segments = narrative_segments(text, resource_urls, invalid_blocks)
         kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)
                 and all((m[1], m[2]) in values for m in TOKEN.finditer(segment))]
-        rendered = '\n\n'.join(TOKEN.sub(substitute, segment).strip() for segment in kept)
-        # Valid independent facts survive even when embedded in a bad sentence.
-        extras = [value for key, value in values.items() if key not in used]
-        rendered = '\n\n'.join([part for part in [rendered, *extras] if part.strip()])
-        if not rendered.strip():
-            return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
-        rendered += '\n\n部分内容未能核验，已省略；已保留可交付的说明和计算片段，自由解释不属于程序认证范围。'
-    else:
-        rendered = TOKEN.sub(substitute, text)
-    status = 'partial' if errors or engine.incomplete else 'verified' if values else 'not_applicable'
-    if engine.cross_units:
+        text = '\n\n'.join(segment.strip() for segment in kept)
+    used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
+    if not text.strip():
+        return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
+    def scope_notes(keys):
+        groups = list(dict.fromkeys(scopes.get(key, ()) for key in keys if scopes.get(key)))
+        # Stable, program-owned references bind each output to its own scope;
+        # an unordered union cannot identify two same-column filtered tables.
+        def name(index):
+            result = ''
+            while index >= 0:
+                result = chr(65 + index % 26) + result
+                index = index // 26 - 1
+            return result
+        refs = {scope:name(i) for i,scope in enumerate(groups)} if len(groups)>1 else {}
+        entries = []
+        for scope in groups:
+            detail = '；'.join(part.removeprefix(engine.source.scope).lstrip('，') for part in scope if part != engine.source.scope)
+            if detail: entries.append(('范围 ' + refs[scope] + '：' if refs else '') + detail)
+            elif refs: entries.append('范围 ' + refs[scope] + '：同上述查询范围')
+        note = '\n\n> 核验范围：' + clean(engine.source.scope) if groups else ''
+        note += ''.join('\n\n> ' + clean(entry) for entry in entries)
+        return {key:'〔范围 ' + refs[scopes[key]] + '〕' for key in keys if scopes.get(key) in refs}, note
+    ordered_keys = list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text)))
+    scope_refs, context_note = scope_notes(ordered_keys)
+    suffix = '\n\n部分内容未能核验，已省略；自由解释不属于程序认证范围。' if errors else ''
+    def fixed_text(segment):
+        return TOKEN.sub(lambda m: values[(m[1],m[2])] + scope_refs.get((m[1],m[2]),'') if m[1]!='table' else scope_refs.get((m[1],m[2]),''), segment)
+    # Reserve notices and artifact markup first. If free narrative itself fills
+    # the entire body, retain whole independent segments rather than cutting a
+    # token/cell or silently omitting every table.
+    reserve = 1000 + 40*sum(m[1]=='table' for m in TOKEN.finditer(text))
+    fixed_budget = MAX_TEXT - len(context_note) - len(suffix) - reserve
+    if len(fixed_text(text)) > fixed_budget:
+        chunks, size = [], 0
+        for segment in narrative_segments(text, resource_urls, {(m[1],m[2]) for m in TOKEN.finditer(text) if m[1] in ('table','chart')}):
+            cost = len(fixed_text(segment)) + 2
+            if size + cost <= max(0,fixed_budget): chunks.append(segment.strip()); size += cost
+        text = '\n\n'.join(chunks)
+        errors.append({'kind':'candidate','code':'presentation_capacity'})
+        suffix = '\n\n正文容量有限，部分段落未展示；已保留完整片段。' + suffix
+        used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
+        if not text.strip(): return source_fallback(envelope, errors)
+        scope_refs, context_note = scope_notes(list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text))))
+    fixed_size = len(fixed_text(text))
+    table_occurrences = sum(m[1]=='table' for m in TOKEN.finditer(text))
+    per_table = max(0, (MAX_TEXT-reserve-fixed_size-len(context_note)-len(suffix)) // max(1,table_occurrences))
+    for key in used & tables.keys():
+        table, columns, formatting = tables[key]
+        stats = {}
+        values[key] = render_table(table, columns, formatting, max_chars=per_table, include_scope=False, stats=stats)
+        if stats['omitted']: errors.append({'kind':'table','id':key[1],'code':'presentation_capacity'})
+    def substitute(match):
+        key = (match[1],match[2])
+        value = values[key]
+        ref = scope_refs.get(key, '')
+        value = value + ref if match[1] == 'fact' else (('> ' + ref + '\n\n') if ref else '') + value
+        return value if match[1] == 'fact' else '\n\n' + value + '\n\n'
+    rendered = TOKEN.sub(substitute, text) + context_note + suffix
+    charts = [chart for chart in charts if ('chart',chart['id']) in used]
+    status = 'partial' if errors or engine.incomplete else 'verified' if used else 'not_applicable'
+    if used & uncertain_keys:
         rendered += '\n\n跨列运算只核验表达式的数值计算；未注明的源单位关系未确认，未作币种换算。'
     if engine.incomplete:
         rendered += '\n\n结果不完整或完整性未确认；上述内容仅基于已返回行，不能作为全量结果，不作完整性认证。'
-    elif not values and not errors:
+    elif not used and not errors:
         rendered += '\n\n本次未提供需要程序复算的数值片段；自由解释不属于程序认证范围。'
     require(len(rendered) <= MAX_TEXT)
     return {'status': status, 'markdown': rendered, 'charts': charts, 'source_complete': not engine.incomplete,
-            'policy': POLICY, 'fact_count': sum(k[0] == 'fact' for k in values),
-            'table_count': sum(k[0] == 'table' for k in values), 'errors': errors}
+            'policy': POLICY, 'fact_count': sum(k[0] == 'fact' for k in used),
+            'table_count': sum(k[0] == 'table' and bool(re.search(r'^\|', values[k], re.M)) for k in used), 'errors': errors}
 
 
 def source_fallback(envelope, errors):
@@ -671,36 +794,15 @@ def source_fallback(envelope, errors):
     """
     engine = Engine(envelope)
     source = engine.source
-    budget = MAX_TEXT - 2000
-    columns = []
-    for col in source.labels:
-        trial = render_table(Table([], source.labels, source.units, source.scope), columns + [col])
-        if len(trial) > budget // 2: break
-        columns.append(col)
-    lines = []
-    shown = 0
-    if columns:
-        header = render_table(Table([], source.labels, source.units, source.scope), columns)
-        lines = [header]
-        size = len(header)
-        for row in source.rows:
-            if (shown + 1) * len(columns) > MAX_CELLS: break
-            line = render_table(Table([row], source.labels, source.units, source.scope, source.numeric, source.kinds), columns).split('\n')[-1]
-            if size + len(line) + 1 > budget: break
-            lines.append(line)
-            size += len(line) + 1
-            shown += 1
-    omitted = shown < len(source.rows) or len(columns) < len(source.labels)
     notice = '分析部分未能通过核验；以下由程序直接展示本次查询已返回的数据，不包含未通过的分析结论。'
-    if omitted:
-        notice += f'\n\n正文容量有限，仅展示 {shown} / {len(source.rows)} 行、{len(columns)} / {len(source.labels)} 列；未展示部分未作汇总，请缩小查询范围或使用现有 Excel 导出。'
     if engine.incomplete:
         notice += '\n\n结果不完整或完整性未确认；已返回行不能代表全量。'
     if not source.rows:
         notice += '\n\n本次查询未返回数据行。'
-    return {'status': 'partial', 'markdown': notice + ('\n\n' + '\n'.join(lines) if lines else ''),
+    table = render_table(source, max_chars=MAX_TEXT - len(notice) - 100)
+    return {'status': 'partial', 'markdown': notice + ('\n\n' + table if table else ''),
             'charts': [], 'source_complete': not engine.incomplete, 'policy': POLICY,
-            'fact_count': 0, 'table_count': 1 if columns else 0, 'errors': errors}
+            'fact_count': 0, 'table_count': 1 if re.search(r'^\|', table, re.M) else 0, 'errors': errors}
 
 
 def evaluate(envelope, candidate, partial=False, resource_urls=()):
@@ -747,7 +849,7 @@ def main():
         rendered_charts = []
         for chart in result['charts']:
             try:
-                rendered_charts.append({'id':chart['id'],'caption':clean(chart['scope']),'image_base64':render(chart)})
+                rendered_charts.append({'id':chart['id'],'caption':'','image_base64':render({**chart, 'scope': ''})})
             except (ImportError,OSError,ValueError,RuntimeError):
                 result['errors'].append({'kind':'chart','id':chart['id'],'code':'chart_render_unavailable'})
                 if not request.get('partial'):

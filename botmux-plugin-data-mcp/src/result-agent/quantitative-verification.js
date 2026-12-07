@@ -101,7 +101,7 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
       writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
       generated.push({ path, filename, type: 'chart' });
       const marker = `{{verified_chart:${chart.id}}}`;
-      const placed = `> ${chart.caption}\n\n![${result.source_complete === false ? '结果不完整的数据图' : '已核验数据图'}](${filename})`;
+      const placed = `${chart.caption ? `> ${chart.caption}\n\n` : ''}![${result.source_complete === false ? '结果不完整的数据图' : '已核验数据图'}](${filename})`;
       markdown = markdown.includes(marker) ? markdown.replaceAll(marker, placed) : markdown + '\n\n' + placed;
     }
     // Existing arbitrary outputs remain available. They are not certified by a

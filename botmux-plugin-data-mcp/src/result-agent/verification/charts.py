@@ -32,7 +32,7 @@ def build_figure(binding):
             ax = main if not axes else main.twinx()
             if axes: ax.spines['right'].set_position(('outward', 60 * (len(axes)-1)))
             axes[key] = ax
-            ax.set_ylabel(binding['labels'][col] + ' (source unit)' if unit.startswith('原字段单位：') or not unit else unit)
+            ax.set_ylabel(binding['labels'][col] + '（单位未确认）' if unit.startswith('原字段单位：') or not unit else unit)
         ax = axes[key]
         values = [math.nan if r[col] is None else float(Decimal(str(r[col]))) for r in rows]
         label = binding['labels'][col]
@@ -52,7 +52,7 @@ def build_figure(binding):
     main.set_xticks(positions, [str(r[x]) if r[x] is not None else '(null)' for r in rows], rotation=35, ha='right')
     main.set_xlabel(binding['labels'][x])
     from textwrap import fill
-    figure.suptitle(fill(binding['scope'], width=70))
+    if binding['scope']: figure.suptitle(fill(binding['scope'], width=70))
     main.legend(lines, names, loc='best')
     return figure, list(axes.values())
 

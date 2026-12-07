@@ -207,12 +207,130 @@ class Kernel(unittest.TestCase):
         incomplete={'manifest':{**source['manifest'],'truncated':True},'rows':source['rows']}
         limited={'op':'limit','input':{'op':'sort','input':SOURCE,'by':[{'column':'amount','descending':True}]},'count':1}
         label=Engine(incomplete).fact(aggregate('sum','amount',limited)).label
-        self.assertIn('排序',label);self.assertIn('前 1 行',label)
+        self.assertNotIn('排序',label)
+        provenance = Engine(incomplete).fact(aggregate('sum','amount',limited)).scopes
+        self.assertTrue(any('排序' in scope and '前 1 行' in scope for scope in provenance))
         self.assertIn('结果不完整',evaluate(incomplete,{'schema_version':1,'markdown':'{{fact:s}}','facts':{'s':fact(aggregate('sum','amount',limited))}})['markdown'])
         table=render_table(e.source);self.assertIn('| amount | id |',table);self.assertIn('12,345.6789',table);self.assertIn('000123',table)
     def test_qualitative_words_alone_do_not_invent_numeric_certification(self):
         result=evaluate(envelope,{'schema_version':1,'markdown':'每日波动和占比需要结合业务背景理解，不能直接推断原因。'})
         self.assertEqual(result['status'],'not_applicable')
+    def test_default_derived_display_rounds_without_changing_exact_source_or_math(self):
+        source={'manifest':{'columns':[{'name':'amount','type':'Decimal(18,4)'}]},
+                'rows':[{'amount':v} for v in ['1.0000','2.0000','2.0000']]}
+        mean=aggregate('mean'); ratio={'op':'divide','left':aggregate('min'),'right':aggregate('max')}
+        percent={'op':'percent','left':aggregate('min'),'right':aggregate('sum')}
+        e=Engine(source)
+        self.assertEqual(e.fact(aggregate('sum')).value, Decimal('5.0000'))
+        self.assertIn('1.6667',render_fact(e.fact(mean),{}))
+        self.assertNotIn('666666',render_fact(e.fact(mean),{}))
+        self.assertIn('0.50',render_fact(e.fact(ratio),{}))
+        self.assertIn('20.00 %',render_fact(e.fact(percent),{}))
+        self.assertIn('1.66666667',render_fact(e.fact(mean),{'places':8}))
+        grouped={'op':'aggregate','input':SOURCE,'group_by':[], 'columns':{'avg':{'op':'mean','column':'amount'}}}
+        self.assertIn('1.6667',render_table(e.table(grouped)))
+        projected={'op':'select','input':grouped,'columns':{'avg':{'op':'field','column':'avg'}}}
+        self.assertIn('1.6667',render_table(e.table(projected)))
+        doubled={'op':'select','input':grouped,'columns':{'doubled':{'op':'add','left':{'op':'field','column':'avg'},'right':{'op':'field','column':'avg'}}}}
+        self.assertIn('3.3333',render_table(e.table(doubled)));self.assertNotIn('333333',render_table(e.table(doubled)))
+        self.assertIn('3.3333',render_fact(e.fact({'op':'add','left':mean,'right':mean}),{}))
+        minimum=e.fact(aggregate('min','avg',grouped))
+        self.assertIn('1.6667',render_fact(minimum,{}));self.assertNotIn('666666',render_fact(minimum,{}))
+        for settings in [{}, {'scale':'raw'}, {'places':None}]:
+            rendered=render_table(e.table(grouped),formatting={'avg':settings})
+            self.assertIn('1.6667',rendered);self.assertNotIn('666666',rendered)
+        # A malformed unrelated column must not invalidate a qualitative answer.
+        bad={'manifest':{'columns':[{'name':'amount','type':'Decimal(18,2)'}]},'rows':[{'amount':'invalid'}]}
+        self.assertEqual(evaluate(bad,{'schema_version':1,'markdown':'请确认口径。'})['status'],'not_applicable')
+
+    def test_text_value_cannot_enter_arithmetic_even_when_its_digits_parse(self):
+        source={'manifest':{'columns':[{'name':'identifier','type':'String'}]},'rows':[{'identifier':'123'}]}
+        cell={'op':'value','input':SOURCE,'column':'identifier','row':0}
+        for op in ['add','subtract','multiply','divide','percent']:
+            with self.subTest(op=op):
+                c={'schema_version':1,'markdown':'{{fact:x}}','facts':{'x':{'expression':{'op':op,'left':cell,'right':cell}}}}
+                self.assertEqual(evaluate(source,c)['status'],'repair')
+
+    def test_compact_row_context_scope_deduplication_and_percent_suffix(self):
+        source={'manifest':{'columns':[{'name':'channel','type':'String'},{'name':'amount','type':'Decimal(18,2)'}]},
+                'rows':[{'channel':'SYNTH_A','amount':'7.00'},{'channel':'SYNTH_B','amount':'11.00'}]}
+        relation={'op':'sort','input':SOURCE,'by':[{'column':'amount','descending':True}]}
+        value={'op':'value','input':relation,'column':'amount','row':0}
+        share={'op':'percent','left':{'op':'sum','input':SOURCE,'column':'amount'},'right':{'op':'sum','input':SOURCE,'column':'amount'}}
+        c={'schema_version':1,'markdown':'{{fact:v}}；{{fact:p}}% {{table:t}}{{chart:c}}',
+           'facts':{'v':{'expression':value},'p':{'expression':share}},'tables':{'t':{'expression':SOURCE}},
+           'charts':{'c':{'expression':SOURCE,'x':'channel','series':[{'column':'amount','kind':'bar'}]}}}
+        r=evaluate(source,c); self.assertEqual(r['status'],'verified',r)
+        inline=r['markdown'].split('> 核验范围：')[0]
+        self.assertIn(r'SYNTH\_B',inline); self.assertNotIn('排序',inline); self.assertNotIn('第 1 行',inline)
+        self.assertNotIn('%%',r['markdown']);self.assertEqual(r['markdown'].count('%'),1)
+        self.assertEqual(r['markdown'].count('核验范围：'),1)
+        self.assertIn('排序',r['markdown']); self.assertIn('当前顺序第 1 行',r['markdown'])
+
+    def test_large_selected_table_is_bounded_without_discarding_other_content(self):
+        source={'manifest':{'columns':[{'name':'identifier','type':'String'},{'name':'payload','type':'String'}], 'row_count':1000, 'truncated':False},
+                'rows':[{'identifier':f'{i:06d}','payload':'synthetic-' + 'q'*80} for i in range(1000)]}
+        c={'schema_version':1,'markdown':'摘要应保留。{{fact:n}}{{table:large}}结论仍保留。{{table:small}}',
+           'facts':{'n':{'expression':{'op':'count','input':SOURCE}}},
+           'tables':{'large':{'expression':SOURCE},'small':{'expression':{'op':'limit','input':SOURCE,'count':1}}}}
+        r=evaluate(source,c)
+        self.assertEqual(r['status'],'partial',r.get('errors'));self.assertLessEqual(len(r['markdown']),50000)
+        self.assertIn('摘要应保留',r['markdown']);self.assertIn('结论仍保留',r['markdown']);self.assertIn('1,000 行',r['markdown'])
+        self.assertIn('/ 1000 行',r['markdown']);self.assertNotIn('分析部分未能通过核验',r['markdown'])
+        self.assertEqual(r['table_count'],2);self.assertIn('000000',r['markdown'])
+        for line in r['markdown'].splitlines():
+            if line.startswith('| '):self.assertTrue(line.endswith(' |'))
+
+    def test_safe_singular_date_and_list_lines_survive_without_orphan_values(self):
+        for text in ['金额最高的一天值得关注。','每一天都有记录。','某一天可能集中处理。']:
+            self.assertEqual(evaluate(envelope,{'schema_version':1,'markdown':text})['status'],'not_applicable',text)
+        for text in ['处理用了三天。','一天有两笔。','近7天。']:
+            self.assertEqual(evaluate(envelope,{'schema_version':1,'markdown':text})['status'],'repair',text)
+        c=doc();c['markdown']='1. 需要结合业务口径。\n2. 尚不能判断原因。\n错误999，{{fact:peak}}。\n后续可补充背景。'
+        c['charts']={'orphan':{'expression':SOURCE,'x':'day','series':[{'column':'amount','kind':'line'}]}}
+        r=evaluate(envelope,c,True)
+        self.assertEqual(r['status'],'partial');self.assertIn('尚不能判断原因',r['markdown']);self.assertIn('后续可补充背景',r['markdown'])
+        self.assertIn('1. 需要结合业务口径。',r['markdown']);self.assertIn('2. 尚不能判断原因。',r['markdown'])
+        self.assertNotIn('264.00',r['markdown']);self.assertNotIn('999',r['markdown']);self.assertEqual(r['fact_count'],0);self.assertEqual(r['charts'],[])
+        c['markdown']='安全摘要。错误999{{chart:orphan}}。后续仍可解释。'
+        r=evaluate(envelope,c,True);self.assertEqual(r['charts'],[]);self.assertIn('后续仍可解释',r['markdown'])
+
+    def test_different_output_scopes_are_mapped_in_narrative_order(self):
+        source={'manifest':{'columns':[{'name':'channel','type':'String'},{'name':'amount','type':'Decimal(18,2)'}]},
+                'rows':[{'channel':'SYNTH_A','amount':'10.00'},{'channel':'SYNTH_B','amount':'20.00'}]}
+        def selected(value):return {'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'channel','value':value}}
+        c={'schema_version':1,'markdown':'先看这部分。{{table:z}}再看另一部分。{{table:a}}',
+           'tables':{'a':{'expression':selected('SYNTH_B'),'columns':['amount']},'z':{'expression':selected('SYNTH_A'),'columns':['amount']}}}
+        r=evaluate(source,c);self.assertEqual(r['status'],'verified',r)
+        first,second=r['markdown'].split('> 核验范围：')[0].split('再看另一部分。')
+        self.assertIn('〔范围 A〕',first);self.assertIn('10.00',first);self.assertNotIn('20.00',first)
+        self.assertIn('〔范围 B〕',second);self.assertIn('20.00',second);self.assertNotIn('10.00',second)
+        notes=r['markdown'].split('> 核验范围：')[1]
+        self.assertIn(r'范围 A：筛选：channel = "SYNTH\_A"',notes)
+        self.assertIn(r'范围 B：筛选：channel = "SYNTH\_B"',notes)
+
+    def test_tight_body_budget_never_silently_discards_a_table(self):
+        source={'manifest':{'columns':[{'name':'value','type':'Int64'}]},'rows':[{'value':3},{'value':5}]}
+        for size in [48000,48900,49950]:
+            c={'schema_version':1,'markdown':'可独立保留的说明。' + 'q'*size + '{{table:t}}', 'tables':{'t':{'expression':SOURCE}}}
+            r=evaluate(source,c,True)
+            self.assertIn(r['status'],['verified','partial']);self.assertLessEqual(len(r['markdown']),50000)
+            self.assertIn('可独立保留的说明',r['markdown'])
+            self.assertTrue('| value |' in r['markdown'] or '表格因正文容量限制未展示' in r['markdown'])
+            self.assertNotIn('分析部分未能通过核验',r['markdown'])
+            if '表格因正文容量限制未展示' in r['markdown']:
+                self.assertEqual(r['table_count'],0);self.assertEqual(r['status'],'partial')
+                self.assertTrue(any(e['code']=='presentation_capacity' for e in r['errors']))
+
+    def test_bad_table_is_local_to_its_block_and_preserves_safe_prose(self):
+        source={'manifest':{'columns':[{'name':'value','type':'Decimal(18,2)'}]},'rows':[{'value':'invalid-synthetic'}]}
+        c={'schema_version':1,'markdown':'结论需要结合业务背景。{{table:bad}}后续可核实口径。', 'tables':{'bad':{'expression':SOURCE}}}
+        self.assertEqual(evaluate(source,c)['status'],'repair')
+        r=evaluate(source,c,True)
+        self.assertEqual(r['status'],'partial',r);self.assertEqual(r['table_count'],0)
+        self.assertIn('结论需要结合业务背景',r['markdown']);self.assertIn('后续可核实口径',r['markdown'])
+        self.assertNotIn('invalid-synthetic',r['markdown']);self.assertNotIn('分析部分未能通过核验',r['markdown'])
+
     def setUp(self): self.e = Engine(envelope)
     def test_incomplete_source_never_certifies_facts_tables_or_chart_scope(self):
         import copy
@@ -257,8 +375,8 @@ class Kernel(unittest.TestCase):
                      'charts': {'c': {'expression': SOURCE, 'x': 'day', 'series': [{'column': 'amount', 'kind': 'bar'}]}}}
         result = evaluate(envelope, candidate)
         self.assertEqual(result['status'], 'verified')
-        self.assertIn('查看结果。\n\n> ', result['markdown'])
-        self.assertIn('本次查询返回范围\n\n| ', result['markdown'])
+        self.assertIn('查看结果。\n\n| ', result['markdown'])
+        self.assertEqual(result['markdown'].count('本次查询返回范围'),1)
         self.assertIn('\n\n继续说明。\n\n{{verified_chart:c}}\n\n结束。', result['markdown'])
 
     def test_partial_keeps_safe_summary_and_drops_only_invalid_sentences(self):

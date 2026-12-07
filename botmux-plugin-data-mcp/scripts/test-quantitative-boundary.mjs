@@ -40,11 +40,11 @@ try {
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),signal:controller.signal}),/timeout/);
  await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base),deadlineMs:Date.now()-1}),/timeout/);
  const unreferenced=await verifyQuantitativeCandidate({...args,envelope:{manifest:{columns:[{name:'a',type:'Int64'}]},rows:[{a:1},{a:2}]},candidate:JSON.stringify({...base,charts:{unused:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}})});
- assert(unreferenced.markdown.includes('本次查询返回范围'));assert(unreferenced.markdown.includes('verified-unused.png'));
+ assert(unreferenced.markdown.includes('本次查询返回范围'));assert(!unreferenced.markdown.includes('verified-unused.png'));assert.equal(unreferenced.files.length,0);assertQuantitativeSeal(unreferenced);
  const incompleteEnvelope={...envelope,manifest:{...envelope.manifest,truncated:true}};
  const incomplete=await verifyQuantitativeCandidate({...args,envelope:incompleteEnvelope,candidate:JSON.stringify({...base,markdown:'观察如下。{{table:t}}{{chart:c}}',tables:{t:{expression:{op:'source'}}},charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}})});
  assert.equal(incomplete.quantitativeSeal.status,'partial');assert(incomplete.markdown.includes('结果不完整'));assert(!incomplete.markdown.includes('已核验数据图'));
- assert(incomplete.markdown.includes('观察如下。\n\n> '));assert(/\n\n!\[结果不完整的数据图\]/.test(incomplete.markdown));assertQuantitativeSeal(incomplete);
+ assert(incomplete.markdown.includes('观察如下。\n\n| '));assert(/\n\n!\[结果不完整的数据图\]/.test(incomplete.markdown));assertQuantitativeSeal(incomplete);
  const qualitative=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify({schema_version:1,markdown:'这是需要进一步解释的现象。1月范围尚待确认。请核实口径。'}),partial:true});
  assert.equal(qualitative.quantitativeSeal.status,'partial');assert(qualitative.markdown.includes('这是需要进一步解释的现象'));assert(!qualitative.markdown.includes('1月'));assertQuantitativeSeal(qualitative);
  const fake=join(root,'slow-python');
@@ -63,7 +63,7 @@ try {
  execFileSync(args.python,['-c','from PIL import Image;import sys;Image.new("RGB",(2,2),"white").save(sys.argv[1])',image]);
  const wrapper=join(race,'delayed-python');
  writeFileSync(wrapper,`#!/usr/bin/env python3\nimport pathlib,time,os,sys\npathlib.Path(${JSON.stringify(mark)}).write_text('started')\nwhile not pathlib.Path(${JSON.stringify(release)}).exists():time.sleep(.01)\nos.execvp(${JSON.stringify(args.python)},[${JSON.stringify(args.python)}]+sys.argv[1:])\n`,{mode:0o700});
- const withChart={...base,charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
+ const withChart={...base,markdown:base.markdown+' {{chart:c}}',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
  const pending=verifyQuantitativeCandidate({...args,candidate:JSON.stringify(withChart),outbound:race,python:wrapper,files:[{path:image,filename:'custom.png',type:'chart'}]});
  for(let i=0;i<150&&!existsSync(mark);i++)await new Promise(r=>setTimeout(r,20));
  assert(existsSync(mark));writeFileSync(image,'not an image: amount=999999');writeFileSync(release,'go');

@@ -2,7 +2,7 @@
 const statuses = new Set(['verified', 'partial', 'failed', 'not_applicable']);
 const kinds = new Set(['candidate', 'narrative', 'fact', 'table', 'chart', 'model']);
 const codes = new Set(['invalid_candidate', 'unbound_quantitative_text', 'missing_reference',
-  'unsupported_or_invalid_definition', 'chart_render_unavailable', 'no_deliverable_content', 'model_request_failed', 'model_request_timeout', 'overall_timeout', 'cancelled', 'parent_disconnected', 'inference_failed', 'verifier_failed', 'output_rejected', 'authentication_failed']);
+  'presentation_capacity', 'unsupported_or_invalid_definition', 'chart_render_unavailable', 'no_deliverable_content', 'model_request_failed', 'model_request_timeout', 'overall_timeout', 'cancelled', 'parent_disconnected', 'inference_failed', 'verifier_failed', 'output_rejected', 'authentication_failed']);
 export function safeNumericDrafts(value) {
   if (!Array.isArray(value)) return [];
   return value.slice(0, 4).flatMap(entry => {
