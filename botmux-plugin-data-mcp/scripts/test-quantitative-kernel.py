@@ -69,7 +69,7 @@ class Kernel(unittest.TestCase):
         self.assertEqual(e.fact({'op':'subtract','left':aggregate('sum','n'),'right':aggregate('sum','previous_n')}).value, 3)
         for op in ['add','subtract','percent']:
             with self.assertRaises(Invalid): e.fact({'op':op,'left':aggregate('sum','current'),'right':aggregate('sum','n')})
-        self.assertEqual(e.fact({'op':'divide','left':aggregate('sum','current'),'right':aggregate('sum','n')}).value, Decimal('23.75')/9)
+        self.assertEqual(display(e.fact({'op':'divide','left':aggregate('sum','current'),'right':aggregate('sum','n')}).value,{'places':12}),'2.638888888889')
     def test_known_source_units_conflict_but_unknown_same_types_can_calculate(self):
         import copy
         source={'manifest':{'columns':[{'name':'current','type':'Decimal(18,2)','unit':'USD'},
@@ -340,6 +340,50 @@ class Kernel(unittest.TestCase):
         self.assertEqual(display('1234567.89', {'scale':'M','places':2}), '1.23M')
         source = {'manifest':{'columns':[{'name':'a'}]},'rows':[{'a':'9007199254740993.01'},{'a':.02},{'a':3}]}
         self.assertEqual(Engine(source).fact(aggregate('sum','a')).value,Decimal('9007199254740996.03'))
+    def test_real_kernel_request_padding_does_not_break_recurring_results(self):
+        import json, subprocess
+        # Independent integer-cent fixtures 205/310/420; filler is unrelated text.
+        source={'manifest':{'schema_version':1,'columns':[{'name':'value','type':'Decimal(18, 2)'},{'name':'base','type':'Decimal(18, 2)'}],
+                            'row_count':3,'truncated':False},
+                'rows':[{'value':value,'base':'3.00'} for value in ['2.05','3.10','4.20']]}
+        total=aggregate('sum','value');base=aggregate('sum','base')
+        definitions={'avg':aggregate('mean','value'),'total':total,
+                     'ratio':{'op':'divide','left':total,'right':{'op':'count','input':SOURCE}},
+                     'share':{'op':'percent','left':total,'right':base},
+                     'growth':{'op':'percent','left':{'op':'subtract','left':total,'right':base},'right':base}}
+        prefixes=[]
+        for size in [2500,10000,30000]:
+            pad='x'*size
+            candidate={'schema_version':1,'markdown':'；'.join('{{fact:'+key+'}}' for key in definitions)+pad,
+                       'facts':{key:fact(value) for key,value in definitions.items()}}
+            request=json.dumps({'envelope':source,'candidate':candidate,'partial':False,'attachments':[],'resource_urls':[]},ensure_ascii=False)
+            if size>8000: self.assertGreater(len(request.encode()),8000)
+            process=subprocess.run([sys.executable,'-E','-s','-B',str(root/'src/result-agent/verification/kernel.py')],
+                                   input=request,capture_output=True,text=True,check=True,timeout=20)
+            result=json.loads(process.stdout)
+            self.assertEqual(result['status'],'verified',result.get('errors'));self.assertEqual(result['errors'],[])
+            self.assertEqual(result['fact_count'],5)
+            for expected in ['3.12','9.35','103.89','3.89']:self.assertIn(expected,result['markdown'])
+            prefixes.append(result['markdown'].split(pad)[0])
+        self.assertEqual(prefixes[0],prefixes[1]);self.assertEqual(prefixes[1],prefixes[2])
+    def test_real_kernel_retains_wide_exact_sum_and_bounds_numeric_ingress(self):
+        import json, subprocess
+        source={'manifest':{'columns':[{'name':'a','type':'NUMERIC(120,2)'}]},'rows':[{'a':'9'*100+'.01'},{'a':'0.02'}]}
+        candidate={'schema_version':1,'markdown':'{{fact:total}}','facts':{'total':fact(aggregate('sum','a'))}}
+        def invoke(data):
+            return json.loads(subprocess.run([sys.executable,'-E','-s','-B',str(root/'src/result-agent/verification/kernel.py')],
+                       input=data,capture_output=True,text=True,check=True,timeout=20).stdout)
+        request={'envelope':source,'candidate':candidate,'partial':False}
+        result=invoke(json.dumps(request))
+        self.assertEqual(result['status'],'verified');self.assertIn(format(int('9'*100),',')+'.03',result['markdown'])
+        source['rows']=[{'a':'SYNTH_LONG_NUMBER'}]
+        raw=json.dumps(request)
+        self.assertEqual(invoke(raw.replace('SYNTH_LONG_NUMBER','9'*4097))['status'],'repair')
+        self.assertEqual(invoke(raw.replace('"SYNTH_LONG_NUMBER"','9'*4097+'.1'))['status'],'repair')
+        # Small magnitude isolates the text-length guard from exponent limits.
+        long_fraction='1.'+'2'*4095
+        self.assertEqual(invoke(raw.replace('SYNTH_LONG_NUMBER',long_fraction))['status'],'repair')
+        self.assertEqual(invoke(raw.replace('"SYNTH_LONG_NUMBER"',long_fraction))['status'],'repair')
     def test_independent_sqlite_integer_reference(self):
         import sqlite3
         db=sqlite3.connect(':memory:')

@@ -49,13 +49,42 @@ def require(ok):
 def number(value):
     require(not isinstance(value, bool) and isinstance(value, (int, float, str, Decimal)))
     text = str(value)
-    require(len(text) <= 4096)
+    # JSON numeric tokens and source strings are bounded at ingress. Internal
+    # Decimal results may contain a long recurring expansion, not a new input.
+    require(isinstance(value, Decimal) or len(text) <= 4096)
     try:
         n = Decimal(text)
     except decimal.InvalidOperation:
         raise Invalid('non_numeric')
     require(n.is_finite() and abs(n.adjusted()) <= 2000)
     return n
+
+
+def arithmetic_precision(values, multiply=False):
+    """Size work from actual operands, never narrative/JSON request length."""
+    if multiply:
+        digits = sum(len(v.as_tuple().digits) for v in values)
+    else:
+        digits = max(v.adjusted() + 1 for v in values) - min(v.as_tuple().exponent for v in values)
+        digits += len(str(len(values)))
+    precision = max(80, digits + 32)
+    require(precision <= 100000)
+    return precision
+
+
+def sum_numbers(values):
+    with localcontext() as ctx:
+        ctx.prec = arithmetic_precision(values)
+        return sum(values, Decimal(0))
+
+
+def quotient(x, y, percent=False):
+    require(y != 0)
+    with localcontext() as ctx:
+        # Preserve operand precision and enough absolute places for display.
+        # A nonterminating quotient has a bounded, operand-owned precision.
+        ctx.prec = max(arithmetic_precision([x, y]), arithmetic_precision([x, y], True))
+        return (x / y) * (100 if percent else 1)
 
 
 def clean(value):
@@ -322,8 +351,8 @@ class Engine:
                 try: [number(v) for v in raw]
                 except (Invalid, decimal.DecimalException): text_values = True
         values = raw if text_values else [number(v) for v in raw]
-        if op == 'sum': value = sum(values, Decimal(0))
-        elif op == 'mean': value = sum(values, Decimal(0)) / len(values)
+        if op == 'sum': value = sum_numbers(values)
+        elif op == 'mean': value = quotient(sum_numbers(values), Decimal(len(values)))
         elif op == 'min': value = min(values)
         elif op == 'max': value = max(values)
         elif op == 'range': value = [min(values), max(values)]
@@ -392,7 +421,12 @@ class Engine:
         label, unit = self.binary_metadata(op, a.label, a.unit, b.label, b.unit)
         x, y = number(a.value), number(b.value)
         if op in ('divide', 'percent'): require(y != 0)
-        value = {'add': lambda: x+y, 'subtract': lambda: x-y, 'multiply': lambda: x*y, 'divide': lambda: x/y, 'percent': lambda: x/y*100}[op]()
+        if op in ('divide', 'percent'):
+            value = quotient(x, y, op == 'percent')
+        else:
+            with localcontext() as ctx:
+                ctx.prec = arithmetic_precision([x, y], op == 'multiply')
+                value = {'add': lambda: x+y, 'subtract': lambda: x-y, 'multiply': lambda: x*y}[op]()
         return Value(value, label, unit, shown_unit=self.unit_display.get(unit))
 
     def scalar(self, e, row, table):
@@ -425,8 +459,10 @@ def display(val, formatting=None):
     require(scale in ('raw', 'K', 'M', '万', '亿'))
     require(places is None or type(places) is int and 0 <= places <= 12)
     n = number(val)
-    if scale != 'raw': n /= {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}[scale]
-    if places is not None: n = n.quantize(Decimal(1).scaleb(-places), rounding=decimal.ROUND_HALF_UP)
+    with localcontext() as ctx:
+        ctx.prec = max(arithmetic_precision([n]), n.adjusted() + 1 + (places or 0) + 32)
+        if scale != 'raw': n /= {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}[scale]
+        if places is not None: n = n.quantize(Decimal(1).scaleb(-places), rounding=decimal.ROUND_HALF_UP)
     return format(n, ',f') + (scale if scale != 'raw' else '')
 
 
@@ -704,12 +740,8 @@ def inspect_images(attachments):
 
 
 def main():
-    request = json.load(sys.stdin, parse_float=Decimal)
-    # Bound Decimal context to input precision, not the process default (28).
-    digits = len(json.dumps(request, default=plain, ensure_ascii=False))
-    with localcontext() as ctx:
-        ctx.prec = max(80, min(digits + 32, 100000))
-        result = evaluate(request['envelope'], request['candidate'], request.get('partial') is True, request.get('resource_urls',[]))
+    request = json.load(sys.stdin, parse_float=number)
+    result = evaluate(request['envelope'], request['candidate'], request.get('partial') is True, request.get('resource_urls',[]))
     if result['status'] in ('verified', 'partial', 'not_applicable'):
         from charts import render
         rendered_charts = []
