@@ -70,6 +70,84 @@ class Kernel(unittest.TestCase):
         for op in ['add','subtract','percent']:
             with self.assertRaises(Invalid): e.fact({'op':op,'left':aggregate('sum','current'),'right':aggregate('sum','n')})
         self.assertEqual(e.fact({'op':'divide','left':aggregate('sum','current'),'right':aggregate('sum','n')}).value, Decimal('23.75')/9)
+    def test_known_source_units_conflict_but_unknown_same_types_can_calculate(self):
+        import copy
+        source={'manifest':{'columns':[{'name':'current','type':'Decimal(18,2)','unit':'USD'},
+                                       {'name':'previous','type':'Decimal(18,2)','unit':'EUR'},
+                                       {'name':'count','type':'UInt64','unit':'笔'}]},
+                'rows':[{'current':'15.25','previous':'5.25','count':2}]}
+        delta={'op':'subtract','left':aggregate('sum','current'),'right':aggregate('sum','previous')}
+        for op in ['add','subtract','percent']:
+            with self.assertRaises(Invalid): Engine(source).fact({**delta,'op':op})
+            with self.assertRaises(Invalid): Engine(source).fact({**delta,'op':op,'right':aggregate('sum','count')})
+        mixed=copy.deepcopy(source)
+        mixed['manifest']['columns'].append({'name':'unknown','type':'Decimal(18,2)'})
+        mixed['rows'][0]['unknown']='3.75'
+        for nested in [
+            {'op':'add','left':{'op':'add','left':aggregate('sum','current'),'right':aggregate('sum','unknown')},'right':aggregate('sum','previous')},
+            {'op':'subtract','left':aggregate('sum','current'),'right':{'op':'add','left':aggregate('sum','previous'),'right':aggregate('sum','unknown')}}]:
+            with self.assertRaises(Invalid): Engine(mixed).fact(nested)
+        ratio=Engine(source).fact({**delta,'op':'divide'})
+        self.assertIn('USD / EUR',render_fact(ratio,{}))
+        self.assertIn('USD / 笔',render_fact(Engine(source).fact({**delta,'op':'divide','right':aggregate('sum','count')}),{}))
+        matching=copy.deepcopy(source);matching['manifest']['columns'][1]['unit']='USD'
+        self.assertEqual(Engine(matching).fact(delta).value,Decimal('10.00'))
+        mixed_type=copy.deepcopy(matching);mixed_type['manifest']['columns'][1]['type']='UInt64';mixed_type['rows'][0]['previous']='5'
+        for op in ['add','subtract','percent']:
+            with self.assertRaises(Invalid): Engine(mixed_type).fact({**delta,'op':op})
+        unknown=copy.deepcopy(source)
+        for col in unknown['manifest']['columns']: col.pop('unit')
+        result=evaluate(unknown,{'schema_version':1,'markdown':'{{fact:delta}}','facts':{'delta':fact(delta)}})
+        self.assertEqual(result['status'],'verified');self.assertIn('10.00',result['markdown'])
+        self.assertIn('current',result['markdown']);self.assertIn('previous',result['markdown'])
+        self.assertIn('单位关系未确认',result['markdown'])
+    def test_derived_unit_identities_do_not_alias_delimiter_bearing_source_names(self):
+        source={'manifest':{'columns':[{'name':'x 加 原字段单位：y','type':'Decimal(18,2)','unit':'USD'},
+                {'name':'z','type':'Decimal(18,2)'},{'name':'x','type':'Decimal(18,2)','unit':'EUR'},
+                {'name':'y 加 原字段单位：z','type':'Decimal(18,2)'}]},
+                'rows':[{'x 加 原字段单位：y':'1.25','z':'2.50','x':'3.75','y 加 原字段单位：z':'5.00'}]}
+        left={'op':'add','left':aggregate('sum','x 加 原字段单位：y'),'right':aggregate('sum','z')}
+        right={'op':'add','left':aggregate('sum','x'),'right':aggregate('sum','y 加 原字段单位：z')}
+        with self.assertRaises(Invalid): Engine(source).fact({'op':'add','left':left,'right':right})
+    def test_nested_unknown_unit_metadata_has_bounded_growth(self):
+        source={'manifest':{'columns':[{'name':'a','type':'Decimal(18,2)'},{'name':'b','type':'Decimal(18,2)'}]},
+                'rows':[{'a':'1.25','b':'2.50'}]}
+        sizes=[]
+        for depth in [6,12]:
+            expression=aggregate('sum','a')
+            for _ in range(depth): expression={'op':'add','left':expression,'right':aggregate('sum','b')}
+            value=Engine(source).fact(expression)
+            self.assertEqual(value.value,Decimal('1.25')+depth*Decimal('2.50'))
+            sizes.append(len(value.unit))
+        self.assertLessEqual(sizes[1],sizes[0]*2)
+    def test_multiple_date_dimensions_require_column_bound_count(self):
+        source={'manifest':{'columns':[{'name':'a','type':'Date'},{'name':'b','type':'Date'}]},
+                'rows':[{'a':'2005-01-01','b':'2005-02-01'},{'a':'2005-01-02','b':'2005-02-01'}]}
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'本次查询有记录的2天。'})['status'],'repair')
+        for column,expected in [('a','2 天'),('b','1 天')]:
+            expression=aggregate('count_distinct',column)
+            result=evaluate(source,{'schema_version':1,'markdown':'{{fact:days}}','facts':{'days':{'expression':expression}}})
+            self.assertEqual(result['status'],'verified');self.assertIn(expected,result['markdown'])
+    def test_counts_bind_object_and_filter_scope_without_claiming_complete_window(self):
+        source={'manifest':{'columns':[{'name':'day','type':'Date'},{'name':'channel','type':'String'}],'truncated':True},
+                'rows':[{'day':'2003-02-01','channel':'SYNTH_A'},{'day':'2003-02-01','channel':'SYNTH_B'}]}
+        # Row/channel count is two, recorded date count is one.
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'本次查询有记录的2天。'})['status'],'repair')
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'本次查询有记录的1天。'})['status'],'partial')
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'筛选渠道后返回2行。'})['status'],'repair')
+        filtered={'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'channel','value':'SYNTH_A'}}
+        c={'schema_version':1,'markdown':'{{fact:days}} {{fact:rows}} {{fact:filtered}}',
+           'facts':{'days':fact(aggregate('count_distinct','day')),
+                    'rows':{'expression':{'op':'count','input':SOURCE}},
+                    'filtered':{'expression':{'op':'count','input':filtered}}}}
+        result=evaluate(source,c)
+        self.assertEqual(result['status'],'partial')
+        self.assertIn('day 有记录的日期数：1.00 天',result['markdown'])
+        self.assertIn('返回行数：2 行',result['markdown'])
+        self.assertIn('channel =',result['markdown']);self.assertIn(r'SYNTH\_A',result['markdown'])
+        self.assertIn('返回行数：1 行',result['markdown'])
+        self.assertIn('不能作为全量',result['markdown'])
+        self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'第2名。'})['status'],'repair')
     def test_original_text_cell_and_date_range_references(self):
         source={'manifest':{'columns':[{'name':'state','type':'String'},{'name':'day','type':'Date'}]},
                 'rows':[{'state':'0009','day':'2003-01-02'},{'state':'SYNTH_B','day':'2003-01-01'}]}
@@ -93,12 +171,12 @@ class Kernel(unittest.TestCase):
     def test_small_metadata_integers_are_not_a_money_whitelist(self):
         source={'manifest':{'columns':[{'name':'day','type':'Date'},{'name':'amount','type':'Decimal(18,2)'}]},
                 'rows':[{'day':'2003-01-01','amount':'10.00'},{'day':'2003-01-02','amount':'20.00'}]}
-        text='最近2天，共2行。\n\n1. 说明口径。\n2. 解释限制。'
+        text='本次查询有记录的2天，本次查询返回2行。\n\n1. 说明口径。\n2. 解释限制。'
         result=evaluate(source,{'schema_version':1,'markdown':text})
         self.assertEqual(result['status'],'not_applicable');self.assertIn(text,result['markdown'])
         empty={'manifest':source['manifest'],'rows':[]}
         self.assertEqual(evaluate(empty,{'schema_version':1,'markdown':'第0名。'})['status'],'repair')
-        self.assertEqual(evaluate(empty,{'schema_version':1,'markdown':'返回0行。'})['status'],'not_applicable')
+        self.assertEqual(evaluate(empty,{'schema_version':1,'markdown':'本次查询返回0行。'})['status'],'not_applicable')
         for bad in ['金额2元。','金额2.00。','占比2%。','近3天。','近-2天。','第2元。','排名2%。','第2个百分点。','第2日元。','第2名元。','第2美元。','第2港币。','排名2‰。','第0名。']:
             self.assertEqual(evaluate(source,{'schema_version':1,'markdown':bad})['status'],'repair',bad)
     def test_mean_and_percent_in_real_envelope_survive_blank_plan_types(self):

@@ -6,6 +6,7 @@ operators and source column names, rather than model-authored metric titles.
 """
 import datetime
 import decimal
+import hashlib
 import json
 import math
 import re
@@ -28,6 +29,7 @@ class Value:
     label: str
     unit: str = ''
     text: bool = False
+    shown_unit: str = None
 
 @dataclass
 class Table:
@@ -120,8 +122,23 @@ class Engine:
             if isinstance(c, dict) and c.get('name') in names and not declared.get(c['name']) and c.get('type'):
                 declared[c['name']] = c['type']
         numeric = {k for k,t in declared.items() if sql_family(t)}
-        self.unit_families = {'原字段单位：' + k: sql_family(t) or ('text' if re.search(r'String|VARCHAR|TEXT|CHAR|Date|Bool', str(t), re.I) else '') for k,t in declared.items()}
+        # Only immutable source-column metadata may declare a unit. Never take
+        # it from an alias, candidate expression or model-authored description.
+        known = {c['name']: c['unit'].strip() for c in columns if isinstance(c, dict)
+                 and isinstance(c.get('unit'), str) and c['unit'].strip()}
+        require(all(len(v) <= 64 and not any(x in v for x in '\r\n\x00')
+                    and not v.startswith('原字段单位：') for v in known.values()))
+        # Keep each source's identity even when two columns share a unit. SQL
+        # types and recorded-date provenance must not alias through 'USD', etc.
+        units = {k: '原字段单位：' + k for k in names}
+        self.unit_families = {units[k]: sql_family(t) or ('text' if re.search(r'String|VARCHAR|TEXT|CHAR|Date|Bool', str(t), re.I) else '') for k,t in declared.items()}
         self.unit_families.update({'行':'integer', '个':'integer', '%':'ratio', '倍':'ratio'})
+        self.known_units = {units[k]: v for k,v in known.items()}
+        self.known_units.update({v: v for v in ('行', '个', '天', '%', '倍')})
+        self.unit_origins = {key: {value} for key,value in self.known_units.items()}
+        self.unit_display = {}
+        self.date_units = {units[k] for k,t in declared.items()
+                           if re.fullmatch(r'(?:Nullable\(|LowCardinality\()*(?:Date|Date32)\)*', str(t).strip(), re.I)}
         self.cross_units = False
         kinds = {}
         for k in names:
@@ -136,7 +153,7 @@ class Engine:
         self.incomplete |= isinstance(manifest.get('row_count'), int) and manifest['row_count'] != len(rows)
         scope = '结果不完整或完整性未确认，仅计算已返回行，不能代表全量' if self.incomplete else '本次查询返回范围'
         self.source = Table([{k: r.get(k) for k in names} for r in rows],
-                            {k: k for k in names}, {k: '原字段单位：' + k for k in names}, scope, numeric, kinds)
+                            {k: k + (' [' + known[k] + ']' if k in known else '') for k in names}, units, scope, numeric, kinds)
         self.nodes = 0
 
     def table(self, expr):
@@ -279,6 +296,8 @@ class Engine:
         col = e['column']
         require(col in table.labels)
         label = table.labels[col]
+        if op == 'count_distinct' and table.units[col] in self.date_units:
+            return label + ' 有记录的日期数', '天'
         names = {'sum': '合计', 'count_distinct': '去重计数', 'min': '最小值', 'max': '最大值', 'mean': '均值', 'range': '取值区间', 'argmin': '最小值及对应维度', 'argmax': '最大值及对应维度', 'value': '原值'}
         return label + ' ' + names[op], '个' if op == 'count_distinct' else table.units[col]
 
@@ -335,18 +354,38 @@ class Engine:
         return self.binary_metadata(op, a, au, b, bu)
 
     def binary_metadata(self, op, a, au, b, bu):
-        same_class = au == bu or self.unit_families.get(au) in ('integer', 'decimal', 'ratio') and self.unit_families.get(au) == self.unit_families.get(bu)
+        aknown, bknown = self.known_units.get(au), self.known_units.get(bu)
+        origins = self.unit_origins.get(au, set()) | self.unit_origins.get(bu, set())
+        # An unknown operand must not erase known currency/unit provenance
+        # before the next add/subtract/percent in a composed expression.
+        known_conflict = len(origins) > 1
+        same_class = not known_conflict and (au == bu
+                     or self.unit_families.get(au) in ('integer', 'decimal', 'ratio') and self.unit_families.get(au) == self.unit_families.get(bu))
         if op in ('add', 'subtract', 'percent'): require(same_class)
-        if au != bu:
+        if au != bu and (aknown is None or bknown is None):
             self.cross_units = True
         name = {'add': '加', 'subtract': '减', 'multiply': '乘', 'divide': '除以', 'percent': '占比'}[op]
         if op == 'percent': unit = '%'
-        elif op == 'divide': unit = '倍' if same_class else au + ' / ' + bu
+        elif op == 'divide' and same_class: unit = '倍'
         elif op in ('add', 'subtract'):
-            unit = au if au == bu else '原字段单位：表达式[' + au + ' ' + name + ' ' + bu + ']'
+            unit = au if au == bu else self.composite_unit(op, au, bu)
             self.unit_families[unit] = self.unit_families.get(au, '')
-        else: unit = au + ' × ' + bu
+            self.unit_origins[unit] = origins
+            if aknown is not None and aknown == bknown: self.known_units[unit] = aknown
+        else:
+            unit = self.composite_unit(op, au, bu)
+            self.unit_display[unit] = '(' + (aknown or self.unit_display.get(au) or '未确认单位') + (' / ' if op == 'divide' else ' × ') + (bknown or self.unit_display.get(bu) or '未确认单位') + ')'
+            self.unit_origins[unit] = {unit}
+            if aknown is not None and bknown is not None: self.known_units[unit] = self.unit_display[unit]
         return '(' + a + ' ' + name + ' ' + b + ')', unit
+
+    def composite_unit(self, op, au, bu):
+        # Hash an unambiguous structure so nested identities stay bounded;
+        # display text is separate and source delimiters cannot alias operands.
+        structure = json.dumps([op, au, bu], ensure_ascii=False, separators=(',', ':'))
+        unit = '原字段单位：表达式#' + hashlib.sha256(structure.encode('utf-8')).hexdigest()
+        require(unit not in self.source.units.values())
+        return unit
 
     def binary(self, op, a, b):
         require(not a.text and not b.text)
@@ -354,7 +393,7 @@ class Engine:
         x, y = number(a.value), number(b.value)
         if op in ('divide', 'percent'): require(y != 0)
         value = {'add': lambda: x+y, 'subtract': lambda: x-y, 'multiply': lambda: x*y, 'divide': lambda: x/y, 'percent': lambda: x/y*100}[op]()
-        return Value(value, label, unit)
+        return Value(value, label, unit, shown_unit=self.unit_display.get(unit))
 
     def scalar(self, e, row, table):
         if e['op'] == 'field':
@@ -375,7 +414,7 @@ class Engine:
         table = self.table(e['input'])
         val = self.aggregate(e, table)
         scope = table.scope.removeprefix(self.source.scope).lstrip('，')
-        return Value(val.value, (scope + '：' if scope else '') + val.label, val.unit, val.text)
+        return Value(val.value, (scope + '：' if scope else '') + val.label, val.unit, val.text, self.unit_display.get(val.unit))
 
 
 def display(val, formatting=None):
@@ -402,7 +441,8 @@ def render_fact(value, formatting):
         rendered = display(v['value'], formatting) + ('（并列：' if len(v['dimensions']) > 1 else '（') + dims + '）'
     elif isinstance(v, list): rendered = ' ～ '.join(display(x, formatting) for x in v)
     else: rendered = display(v, formatting)
-    return clean(value.label) + '：' + rendered + (' ' + clean(value.unit) if value.unit and not value.unit.startswith('原字段单位：') else '')
+    unit = value.shown_unit if value.shown_unit is not None else value.unit if not value.unit.startswith('原字段单位：') else ''
+    return clean(value.label) + '：' + rendered + (' ' + clean(unit) if unit else '')
 
 
 def render_table(table, columns=None, formatting=None):
@@ -477,21 +517,23 @@ def narrative_segments(text, resource_urls):
 
 
 def narrative_integer_values(engine):
-    counts = {len(engine.source.rows)}
-    for col in engine.source.labels:
-        counts.add(len({json.dumps(r[col], default=plain, sort_keys=True, ensure_ascii=False)
-                        for r in engine.source.rows if r[col] is not None}))
-    return counts
+    # A channel count or returned-row count is not evidence of recorded days.
+    date_cols = [col for col in engine.source.labels if engine.source.units[col] in engine.date_units]
+    # Several date dimensions need an explicit column-bound fact; do not pick
+    # whichever date count happens to equal a number in the narrative.
+    days = {len({r[date_cols[0]] for r in engine.source.rows if r[date_cols[0]] is not None})} if len(date_cols) == 1 else set()
+    return {'rows': len(engine.source.rows), 'days': days}
 
 
 def mask_structural_integers(text, counts):
     def supported(match):
         value = int(match['n'])
-        return '结构计数' if value in counts else match[0]
-    # Token boundaries prevent matching the tail of a monetary decimal or ID.
-    text = re.sub(r'(?<![A-Za-z0-9_.,+−-])(?P<n>\d{1,4})\s*(?:个)?(?:自然日|天|日|行)(?![A-Za-z0-9_.元%％])', supported, text)
-    text = re.sub(r'(?:第|排名|序号)\s*(?P<n>\d{1,4})(?![\d.])\s*(?:名|位|项|条|段|点|个|部分)?(?=$|[\s，。；、:：!?！？]|的|是|为|对应|表示|需要|按)',
-                  lambda m: supported(m) if int(m['n']) > 0 else m[0], text)
+        return '返回行数' if value == counts['rows'] else match[0]
+    # Literal counts need an explicit object and full-return scope. Filtered
+    # counts and ranks use ordinary fact expressions with their actual scope.
+    text = re.sub(r'本次查询返回(?P<n>\d{1,4})\s*行(?![A-Za-z0-9_.元%％])', supported, text)
+    text = re.sub(r'本次查询有记录的?\s*(?P<n>\d{1,4})\s*天(?![A-Za-z0-9_.元%％])',
+                  lambda m: '有记录的日期数' if int(m['n']) in counts['days'] else m[0], text)
     ordinals = [int(m[1]) for m in re.finditer(r'^\s*(\d{1,4})[.)、]\s+', text, re.M)]
     if ordinals == list(range(1, len(ordinals)+1)):
         text = re.sub(r'(?m)^(\s*)\d{1,4}[.)、]\s+', r'\1序号 ', text)
@@ -574,7 +616,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         rendered = TOKEN.sub(substitute, text)
     status = 'partial' if errors or engine.incomplete else 'verified' if values else 'not_applicable'
     if engine.cross_units:
-        rendered += '\n\n跨列运算只核验表达式的数值计算；源单位关系未确认，未作币种换算。'
+        rendered += '\n\n跨列运算只核验表达式的数值计算；未注明的源单位关系未确认，未作币种换算。'
     if engine.incomplete:
         rendered += '\n\n结果不完整或完整性未确认；上述内容仅基于已返回行，不能作为全量结果，不作完整性认证。'
     elif not values and not errors:
