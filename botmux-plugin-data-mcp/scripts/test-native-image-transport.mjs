@@ -5,6 +5,33 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runNativeResultTask } from '../src/result-agent/native-cli.js';
+import { createImageHistory } from '../src/result-agent/image-history.js';
+
+// Synthetic protocol blocks: failed requests remain retryable, changed images
+// remain viewable, and only known image slots (not arguments/text) are compacted.
+for (const kind of ['responses', 'chat']) {
+  const history = createImageHistory();
+  const part = kind === 'responses' ? { type: 'input_image', image_url: 'data:image/png;base64,c3ludGhldGlj' }
+    : { type: 'image_url', image_url: { url: 'data:image/png;base64,c3ludGhldGlj' } };
+  const payload = kind === 'responses' ? { input: [{ type: 'function_call_output', call_id: 'synthetic', output: [part] }] }
+    : { messages: [{ role: 'user', content: [part] }] };
+  const original = structuredClone(payload);
+  history.prepare(payload); // No completed response: a retry must retain the image.
+  const first = history.prepare(payload);
+  assert.deepEqual(first.payload, payload);
+  first.completed();
+  const next = history.prepare(payload).payload;
+  assert(!JSON.stringify(next).includes('base64,'));
+  assert.match(JSON.stringify(next), /已查看/);
+  assert.deepEqual(payload, original);
+  assert.deepEqual(createImageHistory().prepare(payload).payload, payload, 'viewed state is task-local');
+  const changed = JSON.parse(JSON.stringify(payload).replace('c3ludGhldGlj', 'Y2hhbmdlZA=='));
+  assert.deepEqual(history.prepare(changed).payload, changed, 'new image bytes must remain viewable');
+  const opaque = { input: [{ type: 'function_call', arguments: JSON.stringify(part) },
+    { type: 'unknown', content: [part] }, { type: 'message', role: 'assistant', content: 'Observation retained.' }],
+    unknown: part };
+  assert.deepEqual(history.prepare(opaque).payload, opaque, 'unknown shapes and conclusions pass through');
+}
 
 // Real native transport + fake CLI/provider. No inference, business data,
 // installed configuration, real image decoder or external resource calls.
@@ -24,6 +51,24 @@ const server=createServer((req,res)=>{
       if(calls===1){
         assert.deepEqual(payload.input,[{role:'user',content:'Inspect final image.'}]);
         stream(res,[['response.output_item.done',{item:{type:'function_call',name:'view_image',call_id:'private-image-call',arguments:'PRIVATE_PATH'}}],['response.completed',{}]]);
+        return;
+      }
+      if(calls===3){
+        if(scenario==='http-rejected'){
+          assert.deepEqual(payload.input,[{type:'function_call_output',call_id:'private-image-call',output:[{type:'input_image',image_url:image}]}],
+            'a rejected image request must remain retryable with the original image');
+          stream(res,[['response.completed',{}]]);
+          return;
+        }
+        const historical = payload.input[0];
+        const content = scenario==='message' ? historical.content : historical.output;
+        assert.equal(content.length,1);
+        assert.equal(content[0].type,'input_text','the next request must replace the viewed image with a text placeholder');
+        assert.match(content[0].text,/已查看/);
+        assert.deepEqual(payload.input.slice(1),[{role:'assistant',content:'Observed a synthetic red dot.'},
+          {role:'user',content:'Continue the explanation.'}]);
+        assert(!JSON.stringify(payload).includes(image));
+        stream(res,[['response.completed',{}]]);
         return;
       }
       const part={type:'input_image',image_url:image};
@@ -58,7 +103,11 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   const scenario=${JSON.stringify(scenario)};
   if(scenario!=='view-failed')send({method:'item/completed',params:{item:{type:'imageView',id:'fixture-view',path:'PRIVATE_PATH'}}});
   const part={type:'input_image',image_url:${JSON.stringify(image)}};
-  await request(scenario==='message'?[{type:'message',role:'user',content:[part]}]:[{type:'function_call_output',call_id:'private-image-call',output:scenario==='view-failed'?'Unable to read image. PRIVATE_PATH':[part]}]);
+  const input=scenario==='message'?[{type:'message',role:'user',content:[part]}]:[{type:'function_call_output',call_id:'private-image-call',output:scenario==='view-failed'?'Unable to read image. PRIVATE_PATH':[part]}];
+  await request(input);
+  if(['tool-output','message'].includes(scenario))await request([...input,
+   {role:'assistant',content:'Observed a synthetic red dot.'},{role:'user',content:'Continue the explanation.'}]);
+  if(scenario==='http-rejected')await request(input);
   send({method:'item/completed',params:{item:{type:'agentMessage',text:'Done.'}}});
   send({method:'turn/completed',params:{turn:{status:'completed'}}});
  } catch {send({method:'turn/completed',params:{turn:{status:'failed'}}});}
@@ -67,14 +116,15 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
       config:{endpoint:new URL(`http://127.0.0.1:${server.address().port}/configured-path`),model:'fixture',deadlineMs:Date.now()+10000},
       envelope:{manifest:{row_count:0,columns:[]},rows:[]},question:'Inspect an image with ordinary tools.',outputs:['analysis'],
       runtimeConfig:{value:key=>key==='DATA_MCP_RESULT_CLI_BIN'?cli:undefined},validateNarrative:value=>assert.equal(value,'Done.')});
-    assert.ifError(serverFailure);assert.equal(calls,2);
+    assert.ifError(serverFailure);assert.equal(calls,['tool-output','message','http-rejected'].includes(scenario)?3:2);
     const audit=result.audit;
     assert.equal(audit.nativeImageToolRequestedCount,1);
     assert.equal(audit.nativeImageViewEventCount,scenario==='view-failed'?0:1);
-    assert.equal(audit.nativeProviderImageRequestCount,scenario==='view-failed'?0:1);
-    assert.equal(audit.nativeProviderImagePartCount,scenario==='view-failed'?0:1);
-    assert.equal(audit.nativeProviderImageDispatchedCount,scenario==='view-failed'?0:1);
-    assert.equal(audit.nativeProviderImageCompletedCount,['tool-output','message'].includes(scenario)?1:0);
+    const imageRequests=scenario==='view-failed'?0:scenario==='http-rejected'?2:1;
+    assert.equal(audit.nativeProviderImageRequestCount,imageRequests);
+    assert.equal(audit.nativeProviderImagePartCount,imageRequests);
+    assert.equal(audit.nativeProviderImageDispatchedCount,imageRequests);
+    assert.equal(audit.nativeProviderImageCompletedCount,['tool-output','message','http-rejected'].includes(scenario)?1:0);
     assert.equal(audit.nativeProviderImageFailedCount,['http-rejected','stream-failed'].includes(scenario)?1:0);
     assert.equal(audit.nativeProviderImageUnconfirmedCount,scenario==='interrupted'?1:0);
     assert.equal(audit.nativeProviderImageInFlightCount,0);

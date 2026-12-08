@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { runNativeResultTask } from '../src/result-agent/native-cli.js';
+import { runNativeResultTask, UNREQUESTED_CHART_INSTRUCTION } from '../src/result-agent/native-cli.js';
 import { runIsolatedResultAgent } from '../src/mcp/result-agent-client.js';
 import { canonicalContext } from './test-result-context-fixture.mjs';
 import { claudeTestRuntime } from './claude-test-runtime.mjs';
@@ -26,6 +26,8 @@ const server = createServer(async (req, res) => {
   assert(request.messages.every((message, index) => message.role !== 'system' || index === 0), 'System message must be at the beginning.');
   assert.equal(request.model, 'claude-synthetic-private');
   assert.equal(request.stream, true);
+  assert.equal(JSON.stringify(request.messages).includes(UNREQUESTED_CHART_INSTRUCTION), scenario !== 'files',
+    'shared task guidance must reach the actual Claude CLI only without the chart output category');
   if (scenario === 'provider400') {
     res.writeHead(400, { 'content-type': 'application/json' });
     res.end('{"error":{"message":"System message must be at the beginning. SYNTHETIC_PRIVATE_ECHO"}}'); return;
@@ -36,12 +38,20 @@ const server = createServer(async (req, res) => {
   let tool;
   if (scenario === 'files' && count === 0) tool = { name: 'Bash', arguments: JSON.stringify({ command: `python3 -c 'import json,pathlib,socket,os,struct,zlib; p=json.load(open("input.json")); assert p["rows"][0]["value"]=="1"; assert not os.environ.get("DATA_MCP_RESULT_MODEL_API_KEY");\ntry: pathlib.Path(${JSON.stringify(outside)}).read_text(); raise AssertionError("host read allowed")\nexcept PermissionError: pass\ntry: socket.create_connection(("127.0.0.1",${server.address().port}),timeout=1); raise AssertionError("host network allowed")\nexcept (PermissionError,OSError): pass\ntry: pathlib.Path("input.json").write_text("changed"); raise AssertionError("input write allowed")\nexcept PermissionError: pass\nchunk=lambda t,d:struct.pack(">I",len(d))+t+d+struct.pack(">I",zlib.crc32(t+d)); pathlib.Path("outputs/chart.png").write_bytes(b"\\x89PNG\\r\\n\\x1a\\n"+chunk(b"IHDR",struct.pack(">IIBBBBB",1,1,8,2,0,0,0))+chunk(b"IDAT",zlib.compress(b"\\0\\xff\\0\\0"))+chunk(b"IEND",b"")); pathlib.Path("outputs/result.txt").write_text("synthetic-result"); pathlib.Path("reply.md").write_text("Synthetic content-file reply.")'`, description: 'Process synthetic input and verify task isolation' }) };
   if (scenario === 'files' && count === 1) tool = { name: 'Read', arguments: JSON.stringify({ file_path: 'outputs/chart.png' }) };
+  if (scenario === 'files' && count === 2) tool = { name: 'Bash', arguments: JSON.stringify({ command: 'printf synthetic-observation', description: 'Continue after viewing the image' }) };
   if (scenario === 'host' && count === 0) tool = { name: request.tools.find(tool => tool.function.name.endsWith('lark_cli')).function.name,
     arguments: JSON.stringify({ args: ['--help'] }) };
-  const delta = tool ? { tool_calls: [{ index: 0, id: `synthetic_tool_${count}`, type: 'function', function: tool }] } : { content: 'Synthetic analysis complete.' };
+  const observation = 'Observed the synthetic red pixel.';
+  const delta = tool ? { ...(scenario === 'files' && count === 2 ? { content: observation } : {}),
+    tool_calls: [{ index: 0, id: `synthetic_tool_${count}`, type: 'function', function: tool }] } : { content: 'Synthetic analysis complete.' };
   if (previous) assert(!JSON.stringify(request).includes('HOST_ONLY_SYNTHETIC_SECRET'));
   if (scenario === 'files' && count === 2) assert(request.messages.some(message => Array.isArray(message.content)
     && message.content.some(part => part.type === 'image_url' && part.image_url.url.startsWith('data:image/png;base64,'))));
+  if (scenario === 'files' && count === 3) {
+    assert(!request.messages.some(message => Array.isArray(message.content)
+      && message.content.some(part => part.type === 'image_url')), 'viewed images must not repeat in later requests');
+    assert(JSON.stringify(request.messages).includes(observation), 'the model observation remains in history');
+  }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const chunk = data => res.write(`data: ${JSON.stringify(data)}\n\n`);
   chunk({ choices: [{ index: 0, delta, finish_reason: null }] });
@@ -56,15 +66,15 @@ try {
   const result = await runNativeResultTask({ pluginHome: join(root, 'plugin'), taskId,
     config: { endpoint: new URL(`http://127.0.0.1:${server.address().port}/v1/chat/completions`), model: 'claude-synthetic-private', apiKey: 'SYNTHETIC_PARENT_KEY', deadlineMs: Date.now() + 45000 },
     envelope: { manifest: { row_count: 2 }, rows: [{ value: '1' }, { value: '2' }] },
-    question: 'Create the requested text file using ordinary tools.', outputs: ['document'],
+    question: 'Create the requested image and text file using ordinary tools.', outputs: ['document', 'chart'],
     runtimeConfig: { value: key => values[key] }, validateNarrative: text => assert.equal(text, 'Synthetic content-file reply.') });
   assert.equal(result.markdown, 'Synthetic content-file reply.');
   assert.equal(result.files.length, 2);
   assert.equal(readFileSync(result.files.find(file => file.filename === 'result.txt').path, 'utf8'), 'synthetic-result');
   assert.equal(readFileSync(result.files.find(file => file.filename === 'chart.png').path).subarray(1, 4).toString(), 'PNG');
   assert.equal(result.audit.messageSource, 'file');
-  assert.equal(payloads.length, 3);
-  assert.equal(result.audit.modelAttemptCount, 3);
+  assert.equal(payloads.length, 4);
+  assert.equal(result.audit.modelAttemptCount, 4);
   assert.equal(result.audit.nativeProviderImageDispatchedCount, 1);
   console.log('real Claude CLI: native Bash/Read image, isolated input/env/files/network, multimodal transport, content-file reply and immutable attachments passed');
   scenario = 'host'; payloads.length = 0;

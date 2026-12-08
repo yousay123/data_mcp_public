@@ -19,6 +19,7 @@ import { createNativeStreamMetrics } from './native-stream-metrics.js';
 import { resultCliKind } from './cli-kind.js';
 import { claudeLaunch, attachClaudeProtocol, handleClaudeMcp } from './claude-cli.js';
 import { handleClaudeInference } from './claude-provider.js';
+import { createImageHistory } from './image-history.js';
 
 const active = new Set();
 const MAX_REQUEST = 40 * 1024 * 1024;
@@ -28,6 +29,8 @@ const MAX_TEXT = 50_000;
 const fenceKeys=['BOTMUX_FENCED_RUN','BOTMUX_TMUX_FENCE_LOG','BOTMUX_TMUX_SERVER_LOG','BOTMUX_TEST_SANDBOX_SCRIPT_LOG','BOTMUX_TMUX_FENCE_PARENT','BOTMUX_TMUX_FENCE_ROOTS','TMUX_TMPDIR','BOTMUX_HC_FENCE_LOG','BOTMUX_HC_BIN','HC_SESSION'];
 
 const fail = code => new Error(`result_agent_cli_${code}`);
+
+export const UNREQUESTED_CHART_INSTRUCTION = 'If the user request does not explicitly ask for charts, do not proactively create charts, including custom images, native charts or program-rendered charts. A chart explicitly requested in the user\'s own words remains allowed even when requested_outputs omits chart. Keep ordinary tools and image inspection available.';
 
 // Reuse the CLI's ordinary tools with a short result-processing role instead
 // of the default repository/coding workflow. No product-function protocol.
@@ -165,6 +168,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
   done.catch(() => {});
   const startedAt=Date.now();
   const timing = createNativeTiming();
+  const imageHistory = createImageHistory();
   const audit = { modelAttemptCount: 0, ...(config.maxAttempts===undefined||config.maxAttempts===1?{modelRetriesUsed:0}:{}), modelRepairCount:0 };
   const gateway = (req, res) => {
     if (cliKind === 'claude') {
@@ -184,7 +188,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
             const result = await handleClaudeMcp(payload, { definition: hostToolDefinition, hostTools, taskId });
             if (res.destroyed || stopped) return;
             res.writeHead(result === null ? 202 : 200, { 'content-type': 'application/json' }); res.end(result === null ? '' : JSON.stringify(result));
-          } else await handleClaudeInference(payload, res, { config, runtimeConfig: options.runtimeConfig, check, audit, timing,
+          } else await handleClaudeInference(payload, res, { config, runtimeConfig: options.runtimeConfig, check, audit, timing, imageHistory,
             requests: upstreamRequests, finishers: providerFinishes, fail: failTurn, recoverableFailures: options.numericVerification === true, onTestExceptionUsed: options.onTestExceptionUsed });
         } catch { if (!res.headersSent) res.writeHead(403); res.end(); }
       });
@@ -206,7 +210,8 @@ async function runNativeResultTaskImpl(options,lifetime) {
       let finishProvider;
       try {
         check();
-        const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        const imageRequest = imageHistory.prepare(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+        const payload = imageRequest.payload;
         if (payload.model !== config.model || payload.stream !== true) throw fail('invalid_provider_request');
         if(config.enableThinking!==undefined)payload.chat_template_kwargs={...payload.chat_template_kwargs,enable_thinking:config.enableThinking};
         if(config.temperature!==undefined)payload.temperature=config.temperature;
@@ -269,7 +274,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
           }
           observer=createNativeStreamMetrics({onContent:()=>providerTiming.firstContent(),
             onImageToolRequested:id=>timing.imageToolRequested(id),
-            onTerminal:outcome=>{terminal??=outcome;providerTiming.end(terminal);providerFinishes.delete(finishProvider);},
+            onTerminal:outcome=>{terminal??=outcome;if(terminal==='completed')imageRequest.completed();providerTiming.end(terminal);providerFinishes.delete(finishProvider);},
             onUnobserved:()=>providerTiming.unobserved()});
           res.writeHead(200, { 'content-type': 'text/event-stream' });
           response.on('data', data => { observer.push(data); if (!res.destroyed) res.write(data); });
@@ -479,6 +484,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       'Process the attached local input.json with your normal execution tools. It contains the full returned result and trusted scope manifest.',
       ...(options.contextEvidence?['evidence.json contains the validated complete map-stage summaries and source catalog after the first context overflow. Use it for the final synthesis; the full raw result remains in input.json for exact computations and artifacts. Summaries are selected evidence, not a verbatim replacement or a proof that unmentioned events do not exist. Do not repeat the overflowing full-result read.']:[]),
       'Follow the user request. Choose the analysis, computations, chart representation and file generation yourself; no business template or fixed series count is prescribed.',
+      ...(!outputs.includes('chart') ? [UNREQUESTED_CHART_INSTRUCTION] : []),
       'For open-ended analytical summaries, lead with the main answer in plain language and organize supporting evidence around the question. Focus explanation on findings and changes that affect that answer rather than narrating every row, group or day. Choose tables, charts and files for readability and the requested use; avoid repeating the same detail in several forms. Preserve explicitly requested detail and completeness, material exceptions and uncertainty. Explain in natural language how the main figures were calculated, using the supplied provenance/scope and computations actually performed: data source, time range, counting/deduplication, amount aggregation, currency and filters as applicable. State missing provenance or scope rather than inventing it. Do not include SQL or function syntax; no separate section is required. Follow the user\'s requested format and depth; there is no fixed sentence count, section structure, Top N, table count or mandatory attachment.',
       'Minimize model/tool round trips while preserving correctness. Batch independent inspection reads. For related local computations and requested files, prefer one cohesive task-local script that loads the input once, reuses calculations and generates and checks the outputs together when practical; choose the code, libraries and presentation yourself. Inspect its concise outcome, then repair only failed or changed work instead of restarting the workflow or rechecking unchanged outputs. Reuse generated files without retranscribing them. Once the requested outputs and necessary checks are complete, deliver and stop; do not add optional exploration, cosmetic revisions or further verification unless the user asked or a concrete issue requires it. This does not authorize retrying an external write with an uncertain outcome.',
       ...(helperRoot ? [ANALYSIS_HELPER_GUIDE] : []),
