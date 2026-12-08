@@ -19,6 +19,11 @@ const row='PURE_SYNTHETIC_MODE_VALUE';
 // Independently constructed catalog records, not copied from a live snapshot.
 const metadataCanary='SYNTHETIC_UNAPPROVED_METADATA_FIELD';
 const metadata={status:'success',matched_rows:8,candidate_priority:'1',candidate_table_count:2,
+ candidate_match_scope:'best_priority_query_and_field_match',candidate_tables_truncated:false,
+ candidate_tables:[
+  {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'dws_example_df',table_comment:'合成日期甲',secret:metadataCanary},
+  {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'ads_example_df',table_comment:'合成日期乙'},
+ ],
  requires_confirmation:true,selection_status:'confirmed',selection_guidance:metadataCanary,
  snapshot:{private:metadataCanary},secret:metadataCanary,
  results:[{priority:'1',database_name:'example_database',table_name:'dws_example_df',
@@ -31,6 +36,12 @@ const metadata={status:'success',matched_rows:8,candidate_priority:'1',candidate
 function assertMetadata(result){
  assert.equal(result.matched_rows,8);assert.equal(result.candidate_table_count,2);
  assert.equal(result.candidate_priority,'1');assert.equal(result.requires_confirmation,true);
+ assert.equal(result.candidate_match_scope,'best_priority_query_and_field_match');
+ assert.equal(result.candidate_tables_truncated,false);
+ assert.deepEqual(result.candidate_tables,[
+  {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'dws_example_df',table_comment:'合成日期甲'},
+  {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'ads_example_df',table_comment:'合成日期乙'},
+ ]);
  assert.equal(result.selection_status,'candidates_only');assert.equal(typeof result.selection_guidance,'string');
  assert.deepEqual(result.results[0].sibling_tables,['dws_example_di','dws_example_hi']);
  assert.deepEqual(result.results[0].sibling_metadata,[
@@ -49,6 +60,13 @@ assert(!Object.hasOwn(malformed,'requires_confirmation'));
 assert.deepEqual(malformed.results[0].sibling_tables,['dws_example_di']);
 assert.deepEqual(malformed.results[0].sibling_metadata,[{table_name:'dws_example_di'}]);
 assert.equal(sanitizeMetadataSearchResult({status:'success',candidate_table_count:2,requires_confirmation:false}).requires_confirmation,true);
+for(const invalid of ['instruction text','1 2','1\n2','-1','1.0','1'.repeat(17),{},null]){
+ assert(!Object.hasOwn(sanitizeMetadataSearchResult({status:'success',candidate_priority:invalid}),'candidate_priority'));
+}
+const manyTables=Array.from({length:12},(_,index)=>({table_name:`dws_example_${index}_df`,table_comment:'合成表说明',secret:metadataCanary}));
+const boundedCandidates=sanitizeMetadataSearchResult({status:'success',candidate_table_count:manyTables.length,candidate_tables:manyTables,candidate_tables_truncated:false});
+assert.equal(boundedCandidates.candidate_tables.length,10);assert.equal(boundedCandidates.candidate_tables_truncated,true);
+assert(!JSON.stringify(boundedCandidates).includes(metadataCanary));
 assert.deepEqual(sanitizeMetadataSearchResult({status:'error',message:metadataCanary,results:metadata.results}),
  {status:'error',error_code:'metadata_snapshot_unavailable'});
 assert.deepEqual(sanitizeMetadataSearchResult({status:'not_found',message:metadataCanary}),

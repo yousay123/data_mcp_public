@@ -34,13 +34,30 @@ export function sanitizeMetadataSearchResult(body) {
     results: Array.isArray(body.results) ? body.results.map(metadataRow) : [],
     selection_status: 'candidates_only',
     // Fixed guidance: do not forward arbitrary service prose across this boundary.
-    selection_guidance: '排序只用于发现候选，不证明业务口径正确或用户已确认。同级多候选须核对指标、业务日期、粒度、单位和覆盖范围；未解决的差异先让用户确认，再执行 SQL。已有明确确认的计划可沿用；单一候选也不等于业务语义已核实。',
+    selection_guidance: '排序只用于发现候选，不证明业务口径正确或用户已确认。同优先级、同查询覆盖和同字段命中档位的多候选须核对指标、业务日期、粒度、单位和覆盖范围；未解决的差异先让用户确认，再执行 SQL。候选摘要截断时需缩小检索或展开结果，不能把摘要当作全集。已有明确确认的计划可沿用；单一候选也不等于业务语义已核实。',
   };
   for (const key of ['matched_rows', 'candidate_table_count']) {
     if (Number.isSafeInteger(body[key]) && body[key] >= 0) result[key] = body[key];
   }
-  if (typeof body.candidate_priority === 'string') result.candidate_priority = body.candidate_priority;
-  if (result.candidate_table_count > 1) result.requires_confirmation = true;
+  if (typeof body.candidate_priority === 'string' && /^[0-9]{1,16}$/.test(body.candidate_priority)) {
+    result.candidate_priority = body.candidate_priority;
+  }
+  if (body.candidate_match_scope === 'best_priority_query_and_field_match') {
+    result.candidate_match_scope = body.candidate_match_scope;
+  }
+  if (Array.isArray(body.candidate_tables)) {
+    const candidates = body.candidate_tables.flatMap(item => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)
+        || typeof item.table_name !== 'string' || !item.table_name.trim()) return [];
+      return [Object.fromEntries([
+        'source_type', 'backend_name', 'database_name', 'table_name', 'table_comment',
+      ].flatMap(key => typeof item[key] === 'string' || item[key] === null ? [[key, item[key]]] : []))];
+    });
+    result.candidate_tables = candidates.slice(0, 10);
+    result.candidate_tables_truncated = body.candidate_tables_truncated === true
+      || candidates.length > 10 || result.candidate_table_count > result.candidate_tables.length;
+  }
+  if (result.candidate_table_count > 1 || result.candidate_tables?.length > 1) result.requires_confirmation = true;
   else if (typeof body.requires_confirmation === 'boolean') {
     result.requires_confirmation = body.requires_confirmation;
   }

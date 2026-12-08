@@ -749,15 +749,51 @@ def test_example_same_priority_sources_require_confirmation_before_ranking_choic
     assert found["candidate_priority"] == "1"
     assert found["requires_confirmation"] is True
     assert found["selection_status"] == "candidates_only"
+    assert {table["table_name"] for table in found["candidate_tables"]} == {
+        "dws_example_df", "ads_example_df"
+    }
+    assert found["candidate_tables_truncated"] is False
 
 
-def test_example_partial_matches_at_same_priority_are_not_silently_ruled_out(tmp_path, monkeypatch):
+def test_example_weaker_lexical_matches_do_not_force_confirmation(tmp_path, monkeypatch):
     rows = [
         _example_row(column="example_amount_usd"),
         _example_row(table="dwd_example_df", column="example_amount"),
     ]
     found = _search_example(tmp_path, monkeypatch, rows, query="example_amount usd", limit=1)
-    assert found["candidate_table_count"] == 2
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+    assert found["selection_status"] == "candidates_only"
+
+
+def test_example_table_context_does_not_inflate_confirmation_scope(tmp_path, monkeypatch):
+    rows = [_example_row(column="example_amount", column_comment="合成 成功金额")]
+    rows += [_example_row(table=f"dws_example_{index}_df", column=f"other_{index}",
+                         table_comment="合成目录", column_comment="其它", biz_definition="其它")
+             for index in range(5)]
+    found = _search_example(tmp_path, monkeypatch, rows, query="合成 成功金额", limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+
+
+def test_example_equal_query_coverage_still_requires_equal_field_relevance(tmp_path, monkeypatch):
+    rows = [
+        _example_row(column_comment="alpha beta"),
+        _example_row(table="dws_example_other_df", column="other", table_comment="alpha beta",
+                     column_comment="unrelated", biz_definition="unrelated"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="alpha beta", limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+
+
+def test_example_candidate_summary_discloses_truncation_independently_of_page_limit(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{index}_df") for index in range(12)]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert len(found["results"]) == 1
+    assert found["candidate_table_count"] == len(rows)
+    assert len(found["candidate_tables"]) == 10
+    assert found["candidate_tables_truncated"] is True
     assert found["requires_confirmation"] is True
 
 

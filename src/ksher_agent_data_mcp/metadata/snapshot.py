@@ -804,6 +804,7 @@ _ATTRIBUTE_COMMENT = re.compile(r"(?:名称|编号|编码|状态|类型|时间|�
 _METRIC_QUERY = re.compile(r"^([\u3400-\u9fff]{2,}?)(金额|笔数|数量|单量|收入|余额|手续费)$")
 _FAMILY_SUFFIX = re.compile(r"_(?:df|di|hi)$", re.IGNORECASE)
 _FAMILY_RESULT_LIMIT = 3
+_CANDIDATE_SUMMARY_LIMIT = 10
 
 
 def _metric_query_parts(term: str) -> tuple[str, ...]:
@@ -839,26 +840,33 @@ def _table_family(row: dict[str, Any]) -> tuple[str, ...]:
 
 
 def _candidate_selection(matches: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> dict[str, Any]:
-    # Count physical candidates before page limits, field caps or sibling grouping.
-    # A higher text/layer rank cannot establish that a different table is irrelevant
-    # to the user's business question, so include every match at the best priority.
-    best_priority = matches[0][0][0]
-    tables = {
-        tuple(str(row.get(key) or "") for key in (
-            "source_type", "backend_name", "database_name", "table_name"
-        ))
-        for key, row in matches if key[0] == best_priority
-    }
+    # Limit this warning to equally relevant lexical candidates. Layer ordering
+    # alone is not evidence that their business meanings are interchangeable.
+    best_tier = matches[0][0][:3]
+    identity_fields = ("source_type", "backend_name", "database_name", "table_name")
+    tables: dict[tuple[str, ...], dict[str, Any]] = {}
+    for key, row in matches:
+        if key[:3] != best_tier:
+            continue
+        identity = tuple(str(row.get(field) or "") for field in identity_fields)
+        if identity not in tables:
+            tables[identity] = {
+                **dict(zip(identity_fields, identity)),
+                "table_comment": row.get("table_comment"),
+            }
     return {
         "candidate_priority": str(matches[0][1].get("priority") or "").strip(),
         "candidate_table_count": len(tables),
+        "candidate_match_scope": "best_priority_query_and_field_match",
+        "candidate_tables": list(tables.values())[:_CANDIDATE_SUMMARY_LIMIT],
+        "candidate_tables_truncated": len(tables) > _CANDIDATE_SUMMARY_LIMIT,
         "requires_confirmation": len(tables) > 1,
         "selection_status": "candidates_only",
         "selection_guidance": (
             "排序和 priority 仅用于发现候选，不证明业务口径正确或用户已确认。"
-            "同级多候选时，先核对指标、业务日期、粒度、单位与覆盖范围，"
+            "同优先级、同查询覆盖、同字段命中档位的多候选，先核对指标、业务日期、粒度、单位与覆盖范围，"
             "展示无法排除的差异并让用户确认，再生成和执行 SQL。"
-            "候选数量在 limit 和兄弟表分组之前计算；需要时缩小关键词或展开候选。"
+            "候选数量在 limit 和兄弟表分组之前计算；摘要截断时须缩小关键词或展开候选。"
             "单一候选也不等于已确认；已有明确确认的计划可沿用。"
         ),
     }
