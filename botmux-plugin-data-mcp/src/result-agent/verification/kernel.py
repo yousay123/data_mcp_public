@@ -99,6 +99,20 @@ def quotient(x, y, percent=False):
         return (x / y) * (100 if percent else 1)
 
 
+def standard_deviation(values, sample=False):
+    # Two-pass Decimal variance avoids float conversion and cancellation from
+    # subtracting E[x]^2 from E[x^2], including large offsets with small spread.
+    require(len(values) >= 2)
+    precision = 2 * arithmetic_precision(values)
+    require(precision <= 100000)
+    with localcontext() as ctx:
+        ctx.prec = precision
+        mean = sum(values, Decimal(0)) / Decimal(len(values))
+        squared = sum(((value - mean) * (value - mean) for value in values), Decimal(0))
+        variance = squared / Decimal(len(values) - (1 if sample else 0))
+        return variance.sqrt()
+
+
 def clean(value):
     """Protect table structure and source tokens without escaping underscores/stars."""
     s = str(value).replace('\n', ' ').replace('\r', ' ')
@@ -237,7 +251,7 @@ class Engine:
                 for key, definition in definitions.items():
                     result[key] = self.aggregate(definition, Table(bucket, parent.labels, parent.units, parent.scope, parent.numeric, parent.kinds, parent.places, parent.filters)).value
                 rows.append(result)
-            computed_numeric = {k for k,d in definitions.items() if d['op'] in ('sum','count','count_distinct','mean')
+            computed_numeric = {k for k,d in definitions.items() if d['op'] in ('sum','count','count_distinct','mean','stddev')
                                 or d.get('column') in parent.numeric or rows and all(r[k] is None or isinstance(r[k], (int,float,Decimal)) for r in rows)}
             kinds = {k: parent.kinds.get(k, set()) for k in groups}
             kinds.update({k: {'number'} if k in computed_numeric else {literal_kind(r[k]) for r in rows if r[k] is not None}
@@ -245,8 +259,8 @@ class Engine:
             return Table(rows, labels, units, parent.scope + ('，按 ' + '、'.join(parent.labels[g] for g in groups) + ' 分组' if groups else ''),
                          {k for k in groups if k in parent.numeric} | computed_numeric, kinds,
                          {**{k:parent.places[k] for k in groups if k in parent.places},
-                          **{k:max(2, parent.places.get(d.get('column'), self.source_places.get(d.get('column'), 2))) if d['op'] == 'mean' else parent.places[d['column']]
-                             for k,d in definitions.items() if d['op'] == 'mean' or d.get('column') in parent.places}}, parent.filters)
+                          **{k:max(2, parent.places.get(d.get('column'), self.source_places.get(d.get('column'), 2))) if d['op'] in ('mean', 'stddev') else parent.places[d['column']]
+                             for k,d in definitions.items() if d['op'] in ('mean', 'stddev') or d.get('column') in parent.places}}, parent.filters)
         if op == 'sort':
             cols = expr['by']
             require(isinstance(cols, list) and cols)
@@ -309,13 +323,14 @@ class Engine:
 
     def aggregate_metadata(self, e, table):
         op = e['op']
-        require(set(e) <= {'op','column','input','dimensions','row'})
-        require(op in ('sum', 'count', 'count_distinct', 'min', 'max', 'mean', 'range', 'argmin', 'argmax', 'value'))
+        require(set(e) <= ({'op','column','input','dimensions','row'} | ({'sample'} if op == 'stddev' else set())))
+        if op == 'stddev': require(type(e.get('sample', False)) is bool)
+        require(op in ('sum', 'count', 'count_distinct', 'min', 'max', 'mean', 'stddev', 'range', 'argmin', 'argmax', 'value'))
         if op == 'count': return '返回行数', '行'
         col = e['column']
         require(col in table.labels)
         label = table.labels[col]
-        names = {'sum': '合计', 'count_distinct': '去重计数', 'min': '最小值', 'max': '最大值', 'mean': '均值', 'range': '取值区间', 'argmin': '最小值及对应维度', 'argmax': '最大值及对应维度', 'value': '原值'}
+        names = {'sum': '合计', 'count_distinct': '去重计数', 'min': '最小值', 'max': '最大值', 'mean': '均值', 'stddev': '样本标准差' if e.get('sample', False) else '总体标准差', 'range': '取值区间', 'argmin': '最小值及对应维度', 'argmax': '最大值及对应维度', 'value': '原值'}
         return label + ' ' + names[op], '个' if op == 'count_distinct' else table.units[col]
 
     def aggregate(self, e, table):
@@ -345,6 +360,7 @@ class Engine:
         values = raw if text_values else [number(v) for v in raw]
         if op == 'sum': value = sum_numbers(values)
         elif op == 'mean': value = quotient(sum_numbers(values), Decimal(len(values)))
+        elif op == 'stddev': value = standard_deviation(values, e.get('sample', False))
         elif op == 'min': value = min(values)
         elif op == 'max': value = max(values)
         elif op == 'range': value = [min(values), max(values)]
@@ -355,7 +371,7 @@ class Engine:
             matches = [{table.labels[k]: r[k] for k in dimensions} for r in table.rows if r[col] is not None and number(r[col]) == target]
             value = {'value': target, 'dimensions': matches}
         if len(raw) != len(table.rows): label += '（忽略空值）'
-        return Value(value, label, unit, text_values, places=max(2, table.places.get(col, self.source_places.get(col, 2))) if op == 'mean' else table.places.get(col))
+        return Value(value, label, unit, text_values, places=max(2, table.places.get(col, self.source_places.get(col, 2))) if op in ('mean', 'stddev') else table.places.get(col))
 
     def normalize_scalar(self, e):
         # JSON numeric literals only; booleans and strings are not constants.

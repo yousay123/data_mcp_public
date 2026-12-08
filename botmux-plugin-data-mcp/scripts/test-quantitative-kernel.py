@@ -807,4 +807,69 @@ class Kernel(unittest.TestCase):
         untouched='**正常结论**。\n\nMDR 与元数据保持原样。'
         self.assertEqual(remove_omissions(untouched),untouched)
 
+    def test_stddev_population_and_sample_match_hand_variance_and_mean_precision(self):
+        # Independent constructions: population [11,15,11,15] has mean 13,
+        # squared deviations 4+4+4+4, variance 4. Sample [6,8,10] has mean 8,
+        # squared deviations 4+0+4, variance 8/(3-1)=4. Both deviations are 2.
+        def source(values):
+            return {'manifest':{'columns':[{'name':'score','type':'Decimal(80,4)'}]},
+                    'rows':[{'score':str(value)} for value in values]}
+        population=source([Decimal(11+4*(n%2)).quantize(Decimal('0.0001')) for n in range(4)])
+        sample=source([6+2*n for n in range(3)])
+        for flag in [None,False]:
+            expression=aggregate('stddev','score',**({} if flag is None else {'sample':flag}))
+            value=Engine(population).fact(expression)
+            self.assertEqual(value.value,Decimal(2),'population standard deviation must divide by n')
+            self.assertEqual(render_fact(value,{}),'2.0000')
+        with localcontext() as ctx:
+            ctx.prec=60
+            # Hand variance 16/3, sqrt rounded to thirty decimal places.
+            precise=Engine(population).fact(aggregate('stddev','score',sample=True)).value
+            self.assertEqual(precise.quantize(Decimal('1e-30')),Decimal('2.309401076758503058036595122008'))
+        expression=aggregate('stddev','score',sample=True)
+        self.assertEqual(Engine(sample).fact(expression).value,Decimal(2),'sample standard deviation must divide by n-1')
+        self.assertEqual(render_fact(Engine(sample).fact(expression),{}),'2.0000')
+        self.assertEqual(render_fact(Engine(sample).fact(aggregate('stddev','score')),{}),'1.6330')
+        # Decimal must retain a small spread around a large common offset.
+        with localcontext() as ctx:
+            ctx.prec=100
+            large=source([Decimal(10)**60 + Decimal(2)*sign for sign in [-1,1,-1,1]])
+        self.assertEqual(Engine(large).fact(aggregate('stddev','score')).value,Decimal(2))
+        grouped={'op':'aggregate','input':SOURCE,'group_by':[],
+                 'columns':{'deviation':{'op':'stddev','column':'score'},'average':{'op':'mean','column':'score'}}}
+        table=Engine(population).table(grouped)
+        self.assertEqual(table.rows[0]['deviation'],Decimal(2));self.assertIn('deviation',table.numeric)
+        self.assertEqual(table.places['deviation'],table.places['average'])
+        self.assertIn('2.0000',render_table(table))
+        for invalid in [0,1,'sample',None]:
+            with self.assertRaises(Invalid): Engine(sample).fact(aggregate('stddev','score',sample=invalid))
+        with self.assertRaises(Invalid): Engine(sample).fact(aggregate('mean','score',sample=True))
+
+    def test_stddev_fewer_than_two_non_null_values_is_omitted(self):
+        for values in [[],[None],[Decimal('9.00')],[None,Decimal('9.00')]]:
+            for sample in [False,True]:
+                source={'manifest':{'columns':[{'name':'score','type':'Decimal(18,2)'}]},
+                        'rows':[{'score':None if value is None else str(value)} for value in values]}
+                candidate={'schema_version':1,'markdown':'独立结论保留。标准差 {{fact:deviation}}。',
+                           'facts':{'deviation':fact(aggregate('stddev','score',sample=sample))}}
+                result=evaluate(source,candidate,True)
+                self.assertEqual(result['status'],'partial')
+                self.assertEqual(result['omitted_count'],1,'short input must omit stddev rather than certify zero')
+                self.assertIn('独立结论保留。',result['markdown']);self.assertNotIn('标准差',result['markdown'])
+                self.assertTrue(any(error['code']=='unsupported_or_invalid_definition' for error in result['errors']))
+
+    def test_cv_divides_stddev_by_mean_and_passes_verification(self):
+        source={'manifest':{'columns':[{'name':'score','type':'Decimal(18,2)'}]},
+                'rows':[{'score':str(11+4*(n%2))} for n in range(4)]}
+        # Population stddev=2 and mean=13, so the hand ratio 2/13 displays .1538.
+        expression={'op':'divide','left':aggregate('stddev','score'),'right':aggregate('mean','score')}
+        candidate={'schema_version':1,'markdown':'CV {{fact:coefficient}}。',
+                   'facts':{'coefficient':{'expression':expression,'format':{'places':4}}}}
+        result=evaluate(source,candidate,True)
+        self.assertEqual(result['status'],'verified','CV must compose stddev and mean without a new sqrt operator')
+        self.assertEqual(result['omitted_count'],0);self.assertIn('0.1538',result['markdown'])
+        expression['left']['sample']=True
+        # Sample variance=16/3; sqrt(16/3)/13 rounds to .1776.
+        self.assertIn('0.1776',evaluate(source,candidate,True)['markdown'])
+
 if __name__=='__main__': unittest.main()
