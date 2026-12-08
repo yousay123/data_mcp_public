@@ -20,6 +20,19 @@ try {
  assert.equal(quantitativePolicyEnabled({protectedResult:true,appId:'cli_test',runtimeConfig:{value:()=>undefined}}),false);
  const good=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(base)});
  assert(good.markdown.includes('0.30'));assertQuantitativeSeal(good);
+ // Exercise all compatibility forms through JSON, the real Python child,
+ // partial rendering and the immutable host seal (independent small decimals).
+ const sourceRelation={op:'source'};
+ const compatibility={schema_version:1,markdown:'**Summary**: {{fact:total}}, {{fact:ratio}}, {{fact:distinct}}; missing {{fact:absent}}.\n\nNext paragraph. {{table:scaled}}',
+  facts:{total:{expression:{op:'aggregate',input:sourceRelation,group_by:[],columns:{total:{op:'sum',column:'a'}}}},
+   ratio:{expression:{op:'percent',left:{op:'field',column:'a'},right:{op:'field',column:'a'}},input:{op:'filter',input:sourceRelation,condition:{op:'eq',column:'a',value:'0.20'}}},
+   distinct:{expression:{op:'count_distinct',input:sourceRelation},column:'a'}},
+  tables:{scaled:{expression:{op:'select',input:sourceRelation,columns:{value:{op:'add',left:0.1,right:0.2}}}}}};
+ const compatible=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(compatibility),partial:true});
+ assert(compatible.markdown.includes('**Summary**: 0.30, 100.00%, 2; missing （未核验）.\n\nNext paragraph.'));
+ assert(compatible.markdown.includes('| 0.3 |'));assert(!compatible.markdown.includes('0.30000000000000004'));
+ assert.equal(compatible.quantitativeSeal.status,'partial');assertQuantitativeSeal(compatible);
+ assert(compatible.audit.numericDrafts.some(d=>d.reasons.some(r=>r.code==='missing_reference')));
  appendQuantitativeStorageNotice(good);assertQuantitativeSeal(good);
  assert.throws(()=>assertQuantitativeSeal({...good,markdown:good.markdown+'999'}),/numeric_seal_changed/);
  const wrong={...base,markdown:'只有 999.99 '+base.markdown};

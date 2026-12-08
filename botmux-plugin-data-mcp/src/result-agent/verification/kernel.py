@@ -193,6 +193,7 @@ class Engine:
         if op == 'select':
             definitions = expr['columns']
             require(isinstance(definitions, dict) and definitions)
+            definitions = {key: self.normalize_scalar(value) for key, value in definitions.items()}
             labels, units = {}, {}
             rows = []
             for key, val in definitions.items():
@@ -348,7 +349,18 @@ class Engine:
         if len(raw) != len(table.rows): label += '（忽略空值）'
         return Value(value, label, unit, text_values, places=max(2, table.places.get(col, self.source_places.get(col, 2))) if op == 'mean' else table.places.get(col))
 
+    def normalize_scalar(self, e):
+        # JSON numeric literals only; booleans and strings are not constants.
+        if type(e) in (int, float, Decimal):
+            return {'op': 'literal', 'value': number(e)}
+        require(isinstance(e, dict))
+        if e.get('op') in ('add', 'subtract', 'multiply', 'divide', 'percent'):
+            require(set(e) == {'op', 'left', 'right'})
+            return {**e, 'left': self.normalize_scalar(e['left']), 'right': self.normalize_scalar(e['right'])}
+        return e
+
     def scalar_places(self, e, table):
+        if e['op'] == 'literal': return None
         if e['op'] == 'field': return table.places.get(e['column'])
         if e['op'] == 'weekday': return None
         if e['op'] in ('divide','percent'): return 2
@@ -357,6 +369,9 @@ class Engine:
 
     def scalar_metadata(self, e, table):
         require(isinstance(e, dict))
+        if e.get('op') == 'literal':
+            require(set(e) == {'op', 'value'} and type(e['value']) in (int, float, Decimal))
+            return plain(number(e['value'])), ''
         require(set(e) <= ({'op','column'} if e.get('op') in ('field','weekday') else {'op','left','right'}))
         if e.get('op') == 'field':
             col = e['column']
@@ -391,6 +406,7 @@ class Engine:
         return Value(value, label, unit,  places=places, scopes=scopes)
 
     def scalar(self, e, row, table):
+        if e['op'] == 'literal': return Value(number(e['value']), plain(e['value']))
         if e['op'] == 'field':
             col = e['column']; require(col in table.labels)
             return Value(row[col], table.labels[col], table.units[col], col not in table.numeric and table.kinds.get(col) == {'string'}, places=table.places.get(col))
@@ -400,13 +416,22 @@ class Engine:
             return Value('星期' + '一二三四五六日'[day.weekday()], table.labels[col] + ' 星期')
         return self.binary(e['op'], self.scalar(e['left'], row, table), self.scalar(e['right'], row, table))
 
-    def fact(self, e):
+    def fact(self, e, context=None):
         require(isinstance(e, dict))
         op = e.get('op')
         if op in ('add', 'subtract', 'multiply', 'divide', 'percent'):
             require(set(e) == {'op','left','right'})
-            return self.binary(op, self.fact(e['left']), self.fact(e['right']))
-        table = self.table(e['input'])
+            return self.binary(op, self.fact(e['left'], context), self.fact(e['right'], context))
+        if op == 'aggregate':
+            table = self.table(e)
+            require(len(table.rows) == 1 and len(table.labels) == 1)
+            e = {'op': 'value', 'column': next(iter(table.labels))}
+        elif op == 'field':
+            require(set(e) == {'op', 'column'} and context is not None and len(context.rows) == 1)
+            table = context
+            e = {'op': 'value', 'column': e['column']}
+        else:
+            table = self.table(e['input'])
         val = self.aggregate(e, table)
         qualifier = '、'.join(table.filters).replace('（按原始类型）','').replace('（按数值）','')
         return Value(val.value, (qualifier + ' · ' if qualifier else '') + val.label, val.unit, val.text, None, val.places, val.scopes or (table.scope,))
@@ -498,6 +523,7 @@ def render_table(table, columns=None, formatting=None, *, max_chars=MAX_TEXT, in
 from light_numbers import NumericSources, replace_unmatched
 SINGLE_REFERENCE = re.compile(r'(?<!\{)\{(fact|table|chart):([^{}\r\n]{1,256})\}(?!\})')
 TOKEN = re.compile(r'\{\{(fact|table|chart):([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}')
+REFERENCE = re.compile(r'\{\{(fact|table|chart):([^{}\r\n]{1,256})\}\}')
 
 
 def narrative_segments(text, resource_urls, split_blocks=()):
@@ -585,8 +611,13 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
             try:
                 require(isinstance(definition, dict))
                 if kind == 'fact':
-                    require(set(definition) <= {'expression', 'format'})
-                    value = engine.fact(definition['expression'])
+                    require(set(definition) <= {'expression', 'format', 'input', 'column'})
+                    expression = definition['expression']
+                    require(isinstance(expression, dict))
+                    if 'column' in definition and 'column' not in expression:
+                        expression = {**expression, 'column': definition['column']}
+                    context = engine.table(definition['input']) if 'input' in definition else None
+                    value = engine.fact(expression, context)
                     values[(kind, key)] = render_fact(value, definition.get('format', {}))
                     numeric_sources.add(value.value)
                     scopes[(kind, key)] = value.scopes
@@ -639,15 +670,19 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         return bool('{{' in rest or '}}' in rest or '```' in rest or re.search(r'^\s*\||!\s*\[|<\s*/?\s*(?:img|table|script|style|iframe)\b|javascript:|file://|https?://', normalized, re.M | re.I))
 
     if unsafe(text): errors.append({'kind': 'narrative', 'code': 'unsafe_narrative'})
-    if any((m[1], m[2]) not in values for m in TOKEN.finditer(text)):
+    if any((m[1], m[2]) not in values for m in REFERENCE.finditer(text)):
         errors.append({'kind': 'narrative', 'code': 'missing_reference'})
     if errors and not partial:
         return {'status': 'repair', 'errors': errors, 'policy': POLICY}
-    if errors:
-        invalid_blocks = {(m[1],m[2]) for m in TOKEN.finditer(text) if m[1] in ('table','chart') and (m[1],m[2]) not in values}
-        segments = narrative_segments(text, resource_urls, invalid_blocks)
-        kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)
-                and all((m[1], m[2]) in values for m in TOKEN.finditer(segment))]
+    # Missing/invalid calculations are local markers, not grounds for dropping
+    # a sentence. Keep the original Markdown layout unless a safety boundary
+    # (unapproved resource/raw markup) requires filtering that node.
+    if not REFERENCE.sub('', text).strip() and not any((m[1], m[2]) in values for m in TOKEN.finditer(text)):
+        return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
+    text = REFERENCE.sub(lambda m: m[0] if (m[1], m[2]) in values else '（未核验）', text)
+    if unsafe(text):
+        segments = narrative_segments(text, resource_urls)
+        kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)]
         text = '\n\n'.join(segment.strip() for segment in kept)
     text, unmatched = replace_unmatched(text, numeric_sources, tuple(resource_urls))
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})

@@ -611,6 +611,7 @@ class Kernel(unittest.TestCase):
             self.assertEqual(result['status'],'partial')
             self.assertIn('保留摘要',result['markdown']);self.assertIn('保留建议',result['markdown'])
             self.assertNotIn(missing,result['markdown'])
+            self.assertIn('坏引用（未核验）。',result['markdown'])
 
     def test_partial_join_keeps_headings_and_unpaired_strong_does_not_swallow_prose(self):
         for marker in ['**','__']:
@@ -618,7 +619,7 @@ class Kernel(unittest.TestCase):
                        'tables':{'bad':{'expression':{'op':'unsupported'}}}}
             result=evaluate(envelope,candidate,True)
             self.assertEqual(result['status'],'partial')
-            self.assertIn('摘要。\n\n## 每日概况\n\n继续说明。',result['markdown'])
+            self.assertIn('摘要。\n\n（未核验）\n## 每日概况\n\n继续说明。',result['markdown'])
             self.assertNotIn('分析部分未能通过核验',result['markdown'])
             self.assertNotIn('。##',result['markdown'])
         # A delimiter in a later paragraph cannot close an earlier stray one.
@@ -640,5 +641,99 @@ class Kernel(unittest.TestCase):
         self.assertEqual(result['status'],'verified')
         self.assertEqual(result['markdown'].count('筛选：'),1)
         self.assertNotIn('左项：',result['markdown']);self.assertNotIn('右项：',result['markdown'])
+
+    # Independent fixture: a=7.25*n, b=5*n, n=1..3; no observed query values.
+    def compatibility_source(self):
+        return {'manifest': {'schema_version': 1, 'columns': [
+            {'name': 'day', 'type': 'String'}, {'name': 'group', 'type': 'String'},
+            {'name': 'a', 'type': 'Decimal(18,2)'}, {'name': 'b', 'type': 'Decimal(18,2)'}],
+            'row_count': 3, 'truncated': False},
+            'rows': [{'day': f'2039-06-0{n}', 'group': f'SYNTH_{n}',
+                      'a': str(Decimal('7.25')*n), 'b': str(Decimal(5)*n)} for n in range(1,4)]}
+
+    def test_single_cell_aggregate_fact_matches_explicit_value(self):
+        source = self.compatibility_source()
+        relation = {'op':'aggregate','input':SOURCE,'group_by':[],
+                    'columns':{'total':{'op':'sum','column':'a'}}}
+        direct = Engine(source).fact(relation)
+        explicit = Engine(source).fact({'op':'value','input':relation,'column':'total'})
+        self.assertEqual(direct, explicit)
+        self.assertEqual(direct.value, Decimal('43.50'))
+        for ambiguous in [{**relation,'group_by':['group']},
+                          {**relation,'columns':{**relation['columns'],'other':{'op':'sum','column':'b'}}}]:
+            result = evaluate(source, {'schema_version':1,'markdown':'Keep {{fact:x}} here.\n\nNext paragraph.',
+                                      'facts':{'x':fact(ambiguous)}}, True)
+            self.assertEqual(result['status'],'partial')
+            self.assertIn('Keep （未核验） here.\n\nNext paragraph.',result['markdown'])
+            self.assertEqual(result['fact_count'],0)
+
+    def test_outer_input_fields_resolve_one_row_and_reject_ambiguous_selection_locally(self):
+        source = self.compatibility_source()
+        selected = {'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'group','value':'SYNTH_2'}}
+        field = lambda col: {'op':'field','column':col}
+        expression = {'op':'percent','left':{'op':'subtract','left':field('a'),'right':field('b')},'right':field('b')}
+        candidate = {'schema_version':1,'markdown':'**Conclusion**: {{fact:g}}.\n\nNext paragraph.',
+                     'facts':{'g':{'expression':expression,'input':selected}}}
+        result = evaluate(source,candidate,True)
+        self.assertEqual(result['status'],'verified')
+        self.assertIn('**Conclusion**: 45.00%.\n\nNext paragraph.',result['markdown'])
+        self.assertEqual(result['fact_count'],1)
+        for relation in [SOURCE,{**selected,'condition':{**selected['condition'],'value':'ABSENT'}}]:
+            broken = {**candidate,'facts':{'g':{'expression':expression,'input':relation}}}
+            result = evaluate(source,broken,True)
+            self.assertEqual(result['status'],'partial')
+            self.assertIn('**Conclusion**: （未核验）.\n\nNext paragraph.',result['markdown'])
+            self.assertTrue(any(e['code']=='unsupported_or_invalid_definition' for e in result['errors']))
+        with self.assertRaises((Invalid,KeyError)): Engine(source).fact(field('a'))
+
+    def test_scalar_constants_use_decimal_in_projection_and_chart(self):
+        source = self.compatibility_source()
+        expression = {'op':'select','input':SOURCE,'columns':{
+            'day':{'op':'field','column':'day'},
+            'scaled':{'op':'multiply','left':{'op':'field','column':'a'},'right':100},
+            'offset':{'op':'add','left':Decimal('0.10'),'right':Decimal('0.20')}, 'constant':7}}
+        table = Engine(source).table(expression)
+        self.assertEqual([row['scaled'] for row in table.rows], [Decimal('725'),Decimal('1450'),Decimal('2175')])
+        self.assertTrue(all(row['offset']==Decimal('0.30') and row['constant']==7 for row in table.rows))
+        result = evaluate(source,{'schema_version':1,'markdown':'Chart {{chart:c}}.',
+                          'charts':{'c':{'expression':expression,'x':'day','series':[{'column':'scaled','kind':'line'}]}}})
+        self.assertEqual(result['status'],'verified')
+        self.assertEqual(result['charts'][0]['rows'][0]['scaled'],Decimal('725'))
+        for bad in [True, '100', float('inf'), float('nan')]:
+            with self.assertRaises((Invalid,KeyError,TypeError,ValueError)):
+                Engine(source).table({'op':'select','input':SOURCE,'columns':{'x':{'op':'multiply','left':{'op':'field','column':'a'},'right':bad}}})
+        with self.assertRaises(Invalid):
+            Engine(source).table({'op':'select','input':SOURCE,'columns':{'x':{'op':'divide','left':{'op':'field','column':'a'},'right':0}}})
+
+    def test_outer_column_is_a_default_not_an_override(self):
+        source = self.compatibility_source()
+        candidate={'schema_version':1,'markdown':'Days {{fact:d}}.',
+                   'facts':{'d':{'expression':{'op':'count_distinct','input':SOURCE},'column':'day'}}}
+        result=evaluate(source,candidate)
+        self.assertEqual(result['status'],'verified');self.assertIn('Days 3.',result['markdown'])
+        candidate['facts']['d']['expression']['column']='day'
+        candidate['facts']['d']['column']='not_a_column'
+        self.assertEqual(evaluate(source,candidate)['status'],'verified')
+        candidate['facts']['d']['expression'].pop('column')
+        failed=evaluate(source,candidate,True)
+        self.assertEqual(failed['status'],'partial');self.assertIn('Days （未核验）.',failed['markdown'])
+
+    def test_invalid_references_mark_in_place_without_deleting_surrounding_markdown(self):
+        source=self.compatibility_source()
+        for kind in ['fact','table','chart']:
+            for braces in ['{{%s:bad}}','{%s:bad}']:
+                candidate={'schema_version':1,'markdown':'**结论**：甲 '+(braces%kind)+'，乙正常 1.50 元。\n\n第二段。',
+                           kind+'s':{'bad':{'expression':{'op':'unsupported'}}}}
+                result=evaluate(source,candidate,True)
+                self.assertEqual(result['status'],'partial')
+                self.assertIn('**结论**：甲 （未核验），乙正常 （未核验）。\n\n第二段。',result['markdown'])
+                self.assertNotIn('分析部分未能通过核验',result['markdown'])
+                self.assertEqual(result['fact_count'],0);self.assertEqual(result['table_count'],0)
+                self.assertEqual(result['charts'],[])
+                self.assertTrue(any(e['code']=='missing_reference' for e in result['errors']))
+        candidate={'schema_version':1,'markdown':'Safe {{fact:missing}}.\n\n[external](https://outside.invalid/)\n\nKeep this.', 'facts':{}}
+        result=evaluate(source,candidate,True)
+        self.assertIn('Safe （未核验）.',result['markdown']);self.assertIn('Keep this.',result['markdown'])
+        self.assertNotIn('https://',result['markdown'])
 
 if __name__=='__main__': unittest.main()
