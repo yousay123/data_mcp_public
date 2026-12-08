@@ -372,7 +372,7 @@ class Engine:
         return self.binary_metadata(op, a, au, b, bu)
 
     def binary_metadata(self, op, a, au, b, bu):
-        name = {'add': '加', 'subtract': '减', 'multiply': '乘', 'divide': '除以', 'percent': '占比'}[op]
+        name = {'add': '加', 'subtract': '减', 'multiply': '乘', 'divide': '比值', 'percent': '比值'}[op]
         return '(' + a + ' ' + name + ' ' + b + ')', '%' if op == 'percent' else ''
 
     def binary(self, op, a, b):
@@ -418,6 +418,7 @@ def display(val, formatting=None):
     scale = formatting.get('scale', 'raw')
     require(scale in ('raw', 'K', 'M', '万', '亿'))
     require(places is None or type(places) is int and 0 <= places <= 12)
+    if scale in ('万', '亿'): places = min(2, places) if places is not None else 2
     n = number(val)
     with localcontext() as ctx:
         ctx.prec = max(arithmetic_precision([n]), n.adjusted() + 1 + (places or 0) + 32)
@@ -439,8 +440,9 @@ def render_fact(value, formatting):
         rendered = display(v['value'], formatting) + ('（并列：' if len(v['dimensions']) > 1 else '（') + dims + '）'
     elif isinstance(v, list): rendered = ' ～ '.join(display(x, formatting) for x in v)
     else: rendered = display(v, formatting)
-    unit = value.shown_unit if value.shown_unit is not None else value.unit if not value.unit.startswith('原字段单位：') else ''
-    return clean(value.label) + '：' + rendered + (' ' + clean(unit) if unit else '')
+    # Inline placeholders supply a value, not an expression label or an
+    # inferred business unit. Count nouns belong to the surrounding prose.
+    return rendered + ('%' if value.unit == '%' else '')
 
 
 def render_table(table, columns=None, formatting=None, *, max_chars=MAX_TEXT, include_scope=True, stats=None):
@@ -504,6 +506,7 @@ def narrative_segments(text, resource_urls, split_blocks=()):
     This is segmentation only, not a general Markdown or semantic validator.
     """
     start, i, brackets, parentheses, ticks = 0, 0, 0, 0, 0
+    emphasis = set()
     while i < len(text):
         resource = next((url for url in resource_urls if text.startswith(url, i)), None)
         if resource:
@@ -512,7 +515,7 @@ def narrative_segments(text, resource_urls, split_blocks=()):
         if url:
             i += len(url[0]); continue
         block = TOKEN.match(text, i)
-        if block and (block[1],block[2]) in split_blocks and not (ticks or brackets or parentheses):
+        if block and (block[1],block[2]) in split_blocks and not (ticks or brackets or parentheses or emphasis):
             if start < i: yield text[start:i]
             yield block[0]
             i = block.end(); start = i
@@ -528,7 +531,13 @@ def narrative_segments(text, resource_urls, split_blocks=()):
             elif ticks == count: ticks = 0
             i = end; continue
         if not ticks:
-            if text[i:i+2] == '\n\n':
+            marker = text[i:i+2]
+            if marker in ('**', '__') and not brackets and not parentheses:
+                if marker in emphasis: emphasis.remove(marker)
+                else: emphasis.add(marker)
+                i += 2
+                continue
+            if text[i:i+2] == '\n\n' and not emphasis:
                 # Inline Markdown nodes cannot span a paragraph. A malformed
                 # node must not swallow a later independent safe paragraph.
                 yield text[start:i+1]
@@ -544,7 +553,7 @@ def narrative_segments(text, resource_urls, split_blocks=()):
             ordered_prefix = char == '.' and re.fullmatch(r'[ \t]*\d{1,4}', text[text.rfind('\n', 0, i)+1:i])
             boundary |= char == '.' and i+1 < len(text) and text[i+1].isspace() and not ordered_prefix
             boundary |= char == '\n'
-            if boundary and not brackets and not parentheses:
+            if boundary and not brackets and not parentheses and not emphasis:
                 yield text[start:i+1]
                 start = i+1
         i += 1
@@ -557,7 +566,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     text = candidate.get('markdown')
     require(isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_TEXT)
     engine = Engine(envelope)
-    values, errors, tables, charts, scopes, percent_facts = {}, [], {}, [], {}, set()
+    values, errors, tables, charts, scopes, fact_suffixes = {}, [], {}, [], {}, {}
     numeric_sources = NumericSources(engine.source.rows)
     for kind, definitions in [('fact', candidate.get('facts', {})), ('table', candidate.get('tables', {})), ('chart', candidate.get('charts', {}))]:
         require(isinstance(definitions, dict) and len(definitions) <= 128)
@@ -571,7 +580,8 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
                     values[(kind, key)] = render_fact(value, definition.get('format', {}))
                     numeric_sources.add(value.value)
                     scopes[(kind, key)] = value.scopes
-                    if value.unit == '%': percent_facts.add(key)
+                    scale = (definition.get('format') or {}).get('scale', 'raw')
+                    fact_suffixes[key] = '%' if value.unit == '%' else scale if scale != 'raw' and not value.text else ''
                 else:
                     allowed = {'expression', 'columns', 'format'} if kind == 'table' else {'expression', 'x', 'series'}
                     require(set(definition) <= allowed)
@@ -600,9 +610,11 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
                 if kind in ('table', 'chart'): numeric_sources.add(table.rows)
             except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError):
                 errors.append({'kind': kind, 'id': key, 'code': 'unsupported_or_invalid_definition'})
-    # The program already supplies the percentage unit; an adjacent copied
-    # suffix has no independent data meaning and is removed before substitution.
-    text = re.sub(r'(\{\{fact:([a-zA-Z][a-zA-Z0-9_]{0,63})\}\})[ \t]*[%％]+', lambda m: m[1] if m[2] in percent_facts else m[0], text)
+    # The program owns explicit format scales and percent signs. Consume only
+    # an adjacent duplicate scale, keeping the model's ordinary noun (元/笔).
+    text = re.sub(r'(\{\{fact:([a-zA-Z][a-zA-Z0-9_]{0,63})\}\})[ \t]*([%％万亿KM]+)',
+                  lambda m: m[1] if fact_suffixes.get(m[2]) == '%' and all(c in '%％' for c in m[3])
+                  or fact_suffixes.get(m[2]) in ('K','M','万','亿') and all(c in 'KM万亿' for c in m[3]) else m[0], text)
     def unsafe(segment):
         rest = TOKEN.sub('', segment)
         for resource in resource_urls: require(isinstance(resource, str))
@@ -626,7 +638,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         segments = narrative_segments(text, resource_urls, invalid_blocks)
         kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)
                 and all((m[1], m[2]) in values for m in TOKEN.finditer(segment))]
-        text = '\n\n'.join(segment.strip() for segment in kept)
+        text = ''.join(kept)
     text, unmatched = replace_unmatched(text, numeric_sources, tuple(resource_urls))
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})
     used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
@@ -634,28 +646,17 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
     def scope_notes(keys):
         groups = list(dict.fromkeys(scopes.get(key, ()) for key in keys if scopes.get(key)))
-        # Stable, program-owned references bind each output to its own scope;
-        # an unordered union cannot identify two same-column filtered tables.
-        def name(index):
-            result = ''
-            while index >= 0:
-                result = chr(65 + index % 26) + result
-                index = index // 26 - 1
-            return result
-        refs = {scope:name(i) for i,scope in enumerate(groups)} if len(groups)>1 else {}
         entries = []
         for scope in groups:
             detail = '；'.join(part.removeprefix(engine.source.scope).lstrip('，') for part in scope if part != engine.source.scope)
-            if detail: entries.append(('范围 ' + refs[scope] + '：' if refs else '') + detail)
-            elif refs: entries.append('范围 ' + refs[scope] + '：同上述查询范围')
-        note = '\n\n> 核验范围：' + clean(engine.source.scope) if groups else ''
-        note += ''.join('\n\n> ' + clean(entry) for entry in entries)
-        return {key:'〔范围 ' + refs[scopes[key]] + '〕' for key in keys if scopes.get(key) in refs}, note
+            if detail and detail not in entries: entries.append(detail)
+        note = '\n\n> 计算范围：' + clean(engine.source.scope) if groups else ''
+        return note + ''.join('\n\n> ' + clean(entry) for entry in entries)
     ordered_keys = list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text)))
-    scope_refs, context_note = scope_notes(ordered_keys)
+    context_note = scope_notes(ordered_keys)
     suffix = '\n\n部分数字或产物未能核验，已就地标注或省略；数值来源匹配不代表文字结论正确。' if errors else ''
     def fixed_text(segment):
-        return TOKEN.sub(lambda m: values[(m[1],m[2])] + scope_refs.get((m[1],m[2]),'') if m[1]!='table' else scope_refs.get((m[1],m[2]),''), segment)
+        return TOKEN.sub(lambda m: values[(m[1],m[2])] if m[1]!='table' else '', segment)
     # Reserve notices and artifact markup first. If free narrative itself fills
     # the entire body, retain whole independent segments rather than cutting a
     # token/cell or silently omitting every table.
@@ -671,7 +672,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         suffix = '\n\n正文容量有限，部分段落未展示；已保留完整片段。' + suffix
         used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
         if not text.strip(): return source_fallback(envelope, errors)
-        scope_refs, context_note = scope_notes(list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text))))
+        context_note = scope_notes(list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text))))
     fixed_size = len(fixed_text(text))
     table_occurrences = sum(m[1]=='table' for m in TOKEN.finditer(text))
     per_table = max(0, (MAX_TEXT-reserve-fixed_size-len(context_note)-len(suffix)) // max(1,table_occurrences))
@@ -683,8 +684,6 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     def substitute(match):
         key = (match[1],match[2])
         value = values[key]
-        ref = scope_refs.get(key, '')
-        value = value + ref if match[1] == 'fact' else (('> ' + ref + '\n\n') if ref else '') + value
         return value if match[1] == 'fact' else '\n\n' + value + '\n\n'
     rendered = TOKEN.sub(substitute, text) + context_note + suffix
     charts = [chart for chart in charts if ('chart',chart['id']) in used]

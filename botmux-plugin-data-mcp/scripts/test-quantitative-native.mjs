@@ -58,7 +58,7 @@ try {
         maxAttempts: 1, deadlineMs: Date.now() + 70000 }, envelope: { manifest: { row_count: 2, columns:[{name:'a'},{name:'day'}] }, rows: [{ a: '2', day:'2001-01-01' }, { a: 3, day:'2001-01-02' }] },
       question: 'Compute the synthetic total, using any suitable ordinary approach.', outputs: ['document'],
       numericVerification: true, ...(partialCase ? {numericRepair:{codes:[]}} : {}),
-      runtimeConfig: { value: key => key === 'DATA_MCP_RESULT_CLI_KIND' ? cliKind : runtime[key] }, validateNarrative: text => { assert(text.includes('a 合计：5')); assert(!text.includes('999')); } });
+      runtimeConfig: { value: key => key === 'DATA_MCP_RESULT_CLI_KIND' ? cliKind : runtime[key] }, validateNarrative: text => { assert(text.includes('观察如下。\n5')); assert(!text.includes('a 合计：')); assert(!text.includes('999')); } });
     assert.equal(result.files.length,1);
     assert.equal(result.audit.numericFacts,1);assert.equal(result.audit.numericTables,1);assert.equal(result.audit.numericCharts,1);
     assert.equal(result.audit.numericStatus,partialCase?'partial':'verified');assert.equal(result.audit.numericOmittedImages,1);

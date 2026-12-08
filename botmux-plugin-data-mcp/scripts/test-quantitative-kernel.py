@@ -89,7 +89,7 @@ class Kernel(unittest.TestCase):
            'tables':{'t':{'expression':SOURCE,'format':{'amount':{'places':2}}}}}
         self.assertEqual(evaluate(source,{'schema_version':1,'markdown':'{{fact:avg}}','facts':{'avg':c['facts']['avg']}})['status'],'verified')
         whole=evaluate(source,c)
-        self.assertEqual(whole['status'],'verified');self.assertIn('15.00',whole['markdown']);self.assertIn('30.00 %',whole['markdown'])
+        self.assertEqual(whole['status'],'verified');self.assertIn('15.00',whole['markdown']);self.assertIn('30.00%',whole['markdown'])
         self.assertEqual(whole['fact_count'],2);self.assertEqual(whole['table_count'],1)
         import copy
         external=copy.deepcopy(source)
@@ -122,7 +122,7 @@ class Kernel(unittest.TestCase):
         self.assertIn('1.6667',render_fact(e.fact(mean),{}))
         self.assertNotIn('666666',render_fact(e.fact(mean),{}))
         self.assertIn('0.50',render_fact(e.fact(ratio),{}))
-        self.assertIn('20.00 %',render_fact(e.fact(percent),{}))
+        self.assertIn('20.00%',render_fact(e.fact(percent),{}))
         self.assertIn('1.66666667',render_fact(e.fact(mean),{'places':8}))
         grouped={'op':'aggregate','input':SOURCE,'group_by':[], 'columns':{'avg':{'op':'mean','column':'amount'}}}
         self.assertIn('1.6667',render_table(e.table(grouped)))
@@ -151,10 +151,10 @@ class Kernel(unittest.TestCase):
            'facts':{'v':{'expression':value},'p':{'expression':share}},'tables':{'t':{'expression':SOURCE}},
            'charts':{'c':{'expression':SOURCE,'x':'channel','series':[{'column':'amount','kind':'bar'}]}}}
         r=evaluate(source,c); self.assertEqual(r['status'],'verified',r)
-        inline=r['markdown'].split('> 核验范围：')[0]
+        inline=r['markdown'].split('> 计算范围：')[0]
         self.assertIn(r'SYNTH\_B',inline); self.assertNotIn('排序',inline); self.assertNotIn('第 1 行',inline)
         self.assertNotIn('%%',r['markdown']);self.assertEqual(r['markdown'].count('%'),1)
-        self.assertEqual(r['markdown'].count('核验范围：'),1)
+        self.assertEqual(r['markdown'].count('计算范围：'),1)
         self.assertIn('排序',r['markdown']); self.assertIn('当前顺序第 1 行',r['markdown'])
 
     def test_large_selected_table_is_bounded_without_discarding_other_content(self):
@@ -165,7 +165,7 @@ class Kernel(unittest.TestCase):
            'tables':{'large':{'expression':SOURCE},'small':{'expression':{'op':'limit','input':SOURCE,'count':1}}}}
         r=evaluate(source,c)
         self.assertEqual(r['status'],'partial',r.get('errors'));self.assertLessEqual(len(r['markdown']),50000)
-        self.assertIn('摘要应保留',r['markdown']);self.assertIn('结论仍保留',r['markdown']);self.assertIn('1,000 行',r['markdown'])
+        self.assertIn('摘要应保留',r['markdown']);self.assertIn('结论仍保留',r['markdown']);self.assertIn('1,000',r['markdown'])
         self.assertIn('/ 1000 行',r['markdown']);self.assertNotIn('分析部分未能通过核验',r['markdown'])
         self.assertEqual(r['table_count'],2);self.assertIn('000000',r['markdown'])
         for line in r['markdown'].splitlines():
@@ -185,19 +185,19 @@ class Kernel(unittest.TestCase):
         c['markdown']='安全摘要。错误999.99{{chart:orphan}}。后续仍可解释。'
         r=evaluate(envelope,c,True);self.assertEqual(len(r['charts']),1);self.assertIn('后续仍可解释',r['markdown'])
 
-    def test_different_output_scopes_are_mapped_in_narrative_order(self):
+    def test_output_scopes_are_collected_without_inline_range_tags(self):
         source={'manifest':{'columns':[{'name':'channel','type':'String'},{'name':'amount','type':'Decimal(18,2)'}]},
                 'rows':[{'channel':'SYNTH_A','amount':'10.00'},{'channel':'SYNTH_B','amount':'20.00'}]}
         def selected(value):return {'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'channel','value':value}}
         c={'schema_version':1,'markdown':'先看这部分。{{table:z}}再看另一部分。{{table:a}}',
            'tables':{'a':{'expression':selected('SYNTH_B'),'columns':['amount']},'z':{'expression':selected('SYNTH_A'),'columns':['amount']}}}
         r=evaluate(source,c);self.assertEqual(r['status'],'verified',r)
-        first,second=r['markdown'].split('> 核验范围：')[0].split('再看另一部分。')
-        self.assertIn('〔范围 A〕',first);self.assertIn('10.00',first);self.assertNotIn('20.00',first)
-        self.assertIn('〔范围 B〕',second);self.assertIn('20.00',second);self.assertNotIn('10.00',second)
-        notes=r['markdown'].split('> 核验范围：')[1]
-        self.assertIn(r'范围 A：筛选：channel = "SYNTH\_A"',notes)
-        self.assertIn(r'范围 B：筛选：channel = "SYNTH\_B"',notes)
+        first,second=r['markdown'].split('> 计算范围：')[0].split('再看另一部分。')
+        self.assertNotIn('〔范围',first);self.assertIn('10.00',first);self.assertNotIn('20.00',first)
+        self.assertNotIn('〔范围',second);self.assertIn('20.00',second);self.assertNotIn('10.00',second)
+        notes=r['markdown'].split('> 计算范围：')[1]
+        self.assertIn(r'筛选：channel = "SYNTH\_A"',notes)
+        self.assertIn(r'筛选：channel = "SYNTH\_B"',notes)
 
     def test_tight_body_budget_never_silently_discards_a_table(self):
         source={'manifest':{'columns':[{'name':'value','type':'Int64'}]},'rows':[{'value':3},{'value':5}]}
@@ -539,5 +539,61 @@ class Kernel(unittest.TestCase):
         incomplete={'manifest':{**envelope['manifest'],'truncated':True},'rows':rows}
         self.assertEqual(evaluate(incomplete,doc())['status'],'partial')
         self.assertIn('不能作为全量',evaluate(incomplete,doc())['markdown'])
+
+    def test_inline_facts_are_values_without_expression_or_range_tags(self):
+        source={'manifest':{'columns':[{'name':'group','type':'String'},{'name':'a','type':'Decimal(18,2)'},{'name':'b','type':'UInt64'}]},
+                'rows':[{'group':'SYNTH_R','a':'42.00','b':24}]}
+        selected={'op':'filter','input':SOURCE,'condition':{'op':'eq','column':'group','value':'SYNTH_R'}}
+        current=aggregate('sum','a',selected);previous=aggregate('sum','b',selected)
+        ratio={'op':'percent','left':current,'right':previous}
+        growth={'op':'percent','left':{'op':'subtract','left':current,'right':previous},'right':previous}
+        candidate={'schema_version':1,'markdown':'本期为上期的 {{fact:ratio}}，增长 {{fact:growth}}；返回 {{fact:n}} 条。',
+                   'facts':{'ratio':{'expression':ratio},'growth':{'expression':growth},'n':{'expression':{'op':'count','input':SOURCE}}}}
+        result=evaluate(source,candidate)
+        self.assertEqual(result['status'],'verified')
+        body,notes=result['markdown'].split('\n\n> 计算范围：')
+        self.assertEqual(body,'本期为上期的 175.00%，增长 75.00%；返回 1 条。')
+        for unwanted in ['合计','原值','占比','〔范围','SYNTH','行 条']:
+            self.assertNotIn(unwanted,body)
+        self.assertIn('group =',notes)
+        self.assertEqual(Engine(source).fact(growth).value,Decimal('75'))
+        # This arithmetic label is deliberately neutral: a ratio does not
+        # become a growth rate just because its value was program-calculated.
+        self.assertEqual(Engine(source).fact(ratio).value,Decimal('175'))
+
+    def test_display_scales_deduplicate_adjacent_model_units_and_cap_places(self):
+        source={'manifest':{'columns':[{'name':'a','type':'Decimal(18,4)'}]},'rows':[{'a':'12345.6789'}]}
+        for scale,noun,expected in [('万','笔','1.23万笔'),('万','元','1.23万元'),('亿','元','0.00亿元')]:
+            for places in [None,0,1,2,8]:
+                fmt={'scale':scale,**({'places':places} if places is not None else {})}
+                value=display('12345.6789',fmt)
+                candidate={'schema_version':1,'markdown':'数值 {{fact:x}} '+scale+noun+'。',
+                           'facts':{'x':{'expression':aggregate('sum','a'),'format':fmt}}}
+                result=evaluate(source,candidate)
+                self.assertEqual(result['status'],'verified')
+                body=result['markdown'].split('\n\n>')[0]
+                self.assertEqual(body,'数值 '+value+noun+'。')
+                self.assertNotIn(scale+' '+scale,body)
+                self.assertLessEqual(len(value[:-1].partition('.')[2]),2)
+                if places is None or places>=2:self.assertIn(expected,body)
+        self.assertEqual(Engine(source).fact(aggregate('sum','a')).value,Decimal('12345.6789'))
+        self.assertEqual(display('12345.6789'), '12,345.6789')
+        table=render_table(Engine(source).source,formatting={'a':{'scale':'万','places':8}})
+        self.assertIn('1.23万',table);self.assertNotIn('1.23456789万',table)
+
+    def test_partial_and_capacity_paths_preserve_complete_bold_spans(self):
+        for marker in ['**','__']:
+            opening=marker+'主要结论。\n后续解释同样保留。'+marker
+            candidate={'schema_version':1,'markdown':opening+'\n\n{{table:bad}}\n\n后续建议。',
+                       'tables':{'bad':{'expression':{'op':'unsupported'}}}}
+            result=evaluate(envelope,candidate,True)
+            self.assertIn(opening,result['markdown']);self.assertEqual(result['markdown'].count(marker),2)
+            self.assertIn('后续建议',result['markdown']);self.assertNotIn('{{table:bad}}',result['markdown'])
+            candidate={'schema_version':1,'markdown':opening+'\n\n'+'q'*49000+'\n\n{{table:t}}',
+                       'tables':{'t':{'expression':SOURCE}}}
+            result=evaluate(envelope,candidate,True)
+            self.assertEqual(result['status'],'partial');self.assertIn(opening,result['markdown'])
+            self.assertEqual(result['markdown'].count(marker),2)
+            self.assertIn('| day |',result['markdown'])
 
 if __name__=='__main__': unittest.main()
