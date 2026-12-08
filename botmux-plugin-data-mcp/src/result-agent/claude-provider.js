@@ -225,7 +225,9 @@ export function claudeMessageStream({ model, emit, onFirstContent = () => {} }) 
 export async function handleClaudeInference(payload, res, context) {
   const { config, runtimeConfig, check, audit, timing, requests, finishers, fail } = context;
   check();
-  const request = claudeChatRequest(payload, config), body = Buffer.from(JSON.stringify(request));
+  const converted = claudeChatRequest(payload, config);
+  const imageRequest = context.imageHistory?.prepare(converted);
+  const request = imageRequest?.payload ?? converted, body = Buffer.from(JSON.stringify(request));
   if (body.length > MAX_BYTES) throw invalid();
   const pinned = await resolvePrivateModelAddress(config.endpoint.hostname, undefined, {
     testException: runtimeConfig.value('DATA_MCP_RESULT_MODEL_TEST_EXCEPTION'), onTestExceptionUsed: context.onTestExceptionUsed });
@@ -285,7 +287,7 @@ export async function handleClaudeInference(payload, res, context) {
       const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
         emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
       response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
-      response.on('end', () => { if (ended) return; try { stream.finish(); finish('completed'); res.end(); } catch { reject(true); } });
+      response.on('end', () => { if (ended) return; try { stream.finish(); imageRequest?.completed(); finish('completed'); res.end(); } catch { reject(true); } });
       response.on('error', () => reject(!context.recoverableFailures));
       response.on('close', () => { if (!response.complete) reject(!context.recoverableFailures); });
     });
