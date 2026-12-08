@@ -844,29 +844,44 @@ def _candidate_selection(matches: list[tuple[tuple[Any, ...], dict[str, Any]]]) 
     # alone is not evidence that their business meanings are interchangeable.
     best_tier = matches[0][0][:3]
     identity_fields = ("source_type", "backend_name", "database_name", "table_name")
-    tables: dict[tuple[str, ...], dict[str, Any]] = {}
+    physical: dict[tuple[str, ...], dict[str, Any]] = {}
+    definitions: dict[tuple[str, ...], dict[str, set[tuple[str, ...]]]] = {}
     for key, row in matches:
         if key[:3] != best_tier:
             continue
         identity = tuple(str(row.get(field) or "") for field in identity_fields)
-        if identity not in tables:
-            tables[identity] = {
-                **dict(zip(identity_fields, identity)),
-                "table_comment": row.get("table_comment"),
-            }
+        physical.setdefault(identity, row)
+        columns = definitions.setdefault(_table_family(row), {})
+        column = str(row.get("column_name") or "")
+        signature = tuple(str(row.get(field) or "") for field in WHITELIST_FIELDS
+                          if field not in {"table_name", "full_path", "table_comment"})
+        columns.setdefault(column, set()).add(signature)
+    conflicts = {family for family, columns in definitions.items()
+                 if any(len(variants) > 1 for variants in columns.values())}
+    choices = set()
+    tables = []
+    for identity, row in physical.items():
+        family = _table_family(row)
+        # With equivalent field metadata, siblings are one selectable family.
+        # Missing source identity or conflicting definitions must not be merged.
+        choice = ("physical", identity) if family in conflicts or not all(identity[:3]) else ("family", family)
+        choices.add(choice)
+        tables.append({**dict(zip(identity_fields, identity)), "table_comment": row.get("table_comment")})
     return {
         "candidate_priority": str(matches[0][1].get("priority") or "").strip(),
-        "candidate_table_count": len(tables),
+        "candidate_table_count": len(choices),
+        "candidate_definition_conflict": bool(conflicts),
         "candidate_match_scope": "best_priority_query_and_field_match",
-        "candidate_tables": list(tables.values())[:_CANDIDATE_SUMMARY_LIMIT],
+        "candidate_tables": tables[:_CANDIDATE_SUMMARY_LIMIT],
         "candidate_tables_truncated": len(tables) > _CANDIDATE_SUMMARY_LIMIT,
-        "requires_confirmation": len(tables) > 1,
+        "requires_confirmation": len(choices) > 1 or bool(conflicts),
         "selection_status": "candidates_only",
         "selection_guidance": (
             "排序和 priority 仅用于发现候选，不证明业务口径正确或用户已确认。"
             "同优先级、同查询覆盖、同字段命中档位的多候选，先核对指标、业务日期、粒度、单位与覆盖范围，"
             "展示无法排除的差异并让用户确认，再生成和执行 SQL。"
             "候选数量在 limit 和兄弟表分组之前计算；摘要截断时须缩小关键词或展开候选。"
+            "字段元数据一致的兄弟表按族计，按已确认的业务规范选取，不单独重复确认；字段定义冲突仍须确认。"
             "单一候选也不等于已确认；已有明确确认的计划可沿用。"
         ),
     }

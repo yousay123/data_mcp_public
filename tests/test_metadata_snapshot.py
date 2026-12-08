@@ -797,12 +797,31 @@ def test_example_candidate_summary_discloses_truncation_independently_of_page_li
     assert found["requires_confirmation"] is True
 
 
-def test_example_sibling_display_grouping_does_not_confirm_table_grain(tmp_path, monkeypatch):
+def test_example_equivalent_siblings_share_a_candidate_without_claiming_confirmation(tmp_path, monkeypatch):
     rows = [_example_row(table=f"dws_example_{suffix}", table_comment=f"合成{suffix}粒度")
             for suffix in ("df", "di", "hi")]
     found = _search_example(tmp_path, monkeypatch, rows, limit=1)
     assert len(found["results"]) == 1
-    assert found["candidate_table_count"] == 3
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+    assert found["candidate_definition_conflict"] is False
+    assert len(found["candidate_tables"]) == 3
+    assert found["selection_status"] == "candidates_only"
+
+
+def test_example_sibling_definition_conflicts_still_require_confirmation(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", biz_definition=f"合成定义{suffix}")
+            for suffix in ("df", "di")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 2
+    assert found["candidate_definition_conflict"] is True
+    assert found["requires_confirmation"] is True
+
+
+def test_example_siblings_with_missing_source_identity_are_not_assumed_equivalent(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", backend_name="") for suffix in ("df", "di")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 2
     assert found["requires_confirmation"] is True
 
 

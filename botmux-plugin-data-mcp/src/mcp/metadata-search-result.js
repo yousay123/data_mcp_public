@@ -4,6 +4,16 @@ const SAFE_METADATA_FIELDS = new Set([
   'column_comment', 'biz_definition', 'sensitive_level', 'ds',
 ]);
 
+function candidateChoice(table) {
+  const identity = ['source_type', 'backend_name', 'database_name'].map(key => table[key]);
+  if (!identity.every(value => typeof value === 'string' && value.trim())) {
+    return JSON.stringify([...identity, 'physical', table.table_name]);
+  }
+  const suffixed = /_(df|di|hi)$/i.test(table.table_name);
+  return JSON.stringify([...identity, suffixed ? 'suffixed' : 'unsuffixed',
+    table.table_name.replace(/_(df|di|hi)$/i, '')]);
+}
+
 function metadataRow(row) {
   const source = row && typeof row === 'object' && !Array.isArray(row) ? row : {};
   const result = Object.fromEntries(Object.entries(source).filter(([key, value]) =>
@@ -34,7 +44,7 @@ export function sanitizeMetadataSearchResult(body) {
     results: Array.isArray(body.results) ? body.results.map(metadataRow) : [],
     selection_status: 'candidates_only',
     // Fixed guidance: do not forward arbitrary service prose across this boundary.
-    selection_guidance: '排序只用于发现候选，不证明业务口径正确或用户已确认。同优先级、同查询覆盖和同字段命中档位的多候选须核对指标、业务日期、粒度、单位和覆盖范围；未解决的差异先让用户确认，再执行 SQL。候选摘要截断时需缩小检索或展开结果，不能把摘要当作全集。已有明确确认的计划可沿用；单一候选也不等于业务语义已核实。',
+    selection_guidance: '排序只用于发现候选，不证明业务口径正确或用户已确认。同优先级、同查询覆盖和同字段命中档位的多候选须核对指标、业务日期、粒度、单位和覆盖范围；未解决的差异先让用户确认，再执行 SQL。候选摘要截断时需缩小检索或展开结果，不能把摘要当作全集。等价兄弟表按族计，按已确认的流程规范选取，不单独重复确认；字段定义冲突仍须确认。已有明确确认的计划可沿用；单一候选也不等于业务语义已核实。',
   };
   for (const key of ['matched_rows', 'candidate_table_count']) {
     if (Number.isSafeInteger(body[key]) && body[key] >= 0) result[key] = body[key];
@@ -57,7 +67,13 @@ export function sanitizeMetadataSearchResult(body) {
     result.candidate_tables_truncated = body.candidate_tables_truncated === true
       || candidates.length > 10 || result.candidate_table_count > result.candidate_tables.length;
   }
-  if (result.candidate_table_count > 1 || result.candidate_tables?.length > 1) result.requires_confirmation = true;
+  if (typeof body.candidate_definition_conflict === 'boolean') {
+    result.candidate_definition_conflict = body.candidate_definition_conflict;
+  }
+  const visibleChoices = new Set((result.candidate_tables ?? []).map(candidateChoice)).size;
+  if (result.candidate_table_count > 1 || visibleChoices > 1 || result.candidate_definition_conflict) {
+    result.requires_confirmation = true;
+  }
   else if (typeof body.requires_confirmation === 'boolean') {
     result.requires_confirmation = body.requires_confirmation;
   }

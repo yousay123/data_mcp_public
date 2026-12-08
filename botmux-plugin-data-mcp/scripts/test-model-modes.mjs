@@ -19,6 +19,7 @@ const row='PURE_SYNTHETIC_MODE_VALUE';
 // Independently constructed catalog records, not copied from a live snapshot.
 const metadataCanary='SYNTHETIC_UNAPPROVED_METADATA_FIELD';
 const metadata={status:'success',matched_rows:8,candidate_priority:'1',candidate_table_count:2,
+ candidate_definition_conflict:false,
  candidate_match_scope:'best_priority_query_and_field_match',candidate_tables_truncated:false,
  candidate_tables:[
   {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'dws_example_df',table_comment:'合成日期甲',secret:metadataCanary},
@@ -37,6 +38,7 @@ function assertMetadata(result){
  assert.equal(result.matched_rows,8);assert.equal(result.candidate_table_count,2);
  assert.equal(result.candidate_priority,'1');assert.equal(result.requires_confirmation,true);
  assert.equal(result.candidate_match_scope,'best_priority_query_and_field_match');
+ assert.equal(result.candidate_definition_conflict,false);
  assert.equal(result.candidate_tables_truncated,false);
  assert.deepEqual(result.candidate_tables,[
   {source_type:'ck',backend_name:'example_backend',database_name:'example_database',table_name:'dws_example_df',table_comment:'合成日期甲'},
@@ -52,6 +54,15 @@ function assertMetadata(result){
  assert(!JSON.stringify(result).includes(metadataCanary));
 }
 assertMetadata(sanitizeMetadataSearchResult(metadata));
+const siblings={...metadata,candidate_table_count:1,requires_confirmation:false,
+ candidate_tables:[metadata.candidate_tables[0],{...metadata.candidate_tables[0],table_name:'dws_example_di'}]};
+const siblingResult=sanitizeMetadataSearchResult(siblings);
+assert.equal(siblingResult.requires_confirmation,false);assert.equal(siblingResult.candidate_tables.length,2);
+assert.equal(siblingResult.selection_status,'candidates_only');
+assert.equal(sanitizeMetadataSearchResult({...siblings,candidate_definition_conflict:true}).requires_confirmation,true);
+assert.equal(sanitizeMetadataSearchResult({...siblings,candidate_tables:metadata.candidate_tables}).requires_confirmation,true);
+assert.equal(sanitizeMetadataSearchResult({...siblings,candidate_tables:siblings.candidate_tables.map(t=>({...t,backend_name:null}))}).requires_confirmation,true);
+let metadataResponse=metadata;
 const malformed=sanitizeMetadataSearchResult({status:'success',matched_rows:-1,candidate_table_count:'2',
  requires_confirmation:'false',results:[{sibling_tables:[null,{},'dws_example_di'],
  sibling_metadata:[null,[],{table_name:{}},{table_name:'dws_example_di',table_comment:{secret:metadataCanary},secret:metadataCanary}]}]});
@@ -75,7 +86,7 @@ const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req
  const body=JSON.parse(data);requests.push(body);
  if(body.sql==='SELECT refused'){res.writeHead(403,{'content-type':'application/json'});res.end(JSON.stringify({error_code:'PRIVATE_UPSTREAM_DETAIL',message:'PRIVATE_UPSTREAM_DETAIL'}));return;}
  res.writeHead(200,{'content-type':'application/json'});
- if(req.url==='/agent/search-metadata-snapshot'){assert.deepEqual(body,{query:'example',limit:1});res.end(JSON.stringify(metadata));return;}
+ if(req.url==='/agent/search-metadata-snapshot'){assert.deepEqual(body,{query:'example',limit:1});res.end(JSON.stringify(metadataResponse));return;}
  if(req.url==='/validate'){
   if(body.sql==='SELECT private_failure'){
    res.end(JSON.stringify({status:'validation_error',error_code:'PRIVATE_DB_CODE',issues:[{code:'unclassified_driver_error',message:'PRIVATE_DB_ERROR',suggested_action:'PRIVATE_DB_HINT'}]}));return;
@@ -103,12 +114,24 @@ function start(mode, extraEnv = {}){
  return {async rpc(method,params={}){const id=++seq;const result=new Promise((r,j)=>{const timer=setTimeout(()=>j(new Error('synthetic_mode_rpc_timeout')),10000);pending.set(id,v=>{clearTimeout(timer);r(v);});});child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n');return result;},async call(name,args={},identity=caller){return this.rpc('tools/call',{name,arguments:args,_meta:{botmuxTrustedCaller:identity}});},async close(){child.stdin.end();const exit=await ended;assert.equal(exit.code,0);for(const marker of [row,'PRIVATE_DB_ERROR','PRIVATE_DYNAMIC_ALIAS'])assert(!exit.stderr.includes(marker));}};
 }
 const payload=r=>JSON.parse(r.result.content[0].text);
+async function checkSiblingCandidate(p, identity=caller){
+ try{
+  metadataResponse=siblings;
+  const selected=payload(await p.call('search_metadata_snapshot',{query:'example',limit:1},identity));
+  assert.equal(selected.candidate_table_count,1);assert.equal(selected.requires_confirmation,false);
+  assert.equal(selected.candidate_tables.length,2);assert.equal(selected.selection_status,'candidates_only');
+  metadataResponse={...siblings,candidate_definition_conflict:true};
+  const conflict=payload(await p.call('search_metadata_snapshot',{query:'example',limit:1},identity));
+  assert.equal(conflict.candidate_definition_conflict,true);assert.equal(conflict.requires_confirmation,true);
+ }finally{metadataResponse=metadata;}
+}
 try{
  for(const mode of [undefined,'single']){
   const p=start(mode);const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);
   assert(names.includes('run_query_for_user'));assert(!names.includes('deliver_query_result_for_user'));assert(!names.includes('continue_query_result_for_user'));assert(!names.includes('get_query_delivery_status_for_user'));assert(!names.includes('inspect_registered_resources_for_user'));
   assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'single');
   assertMetadata(payload(await p.call('search_metadata_snapshot',{query:'example',limit:1})));
+  await checkSiblingCandidate(p);
   const upstreamDenied=payload(await p.call('validate_sql_for_user',{sql:'SELECT refused'}));
   assert.equal(upstreamDenied.error_code,'data_mcp_service_error');assert.equal(upstreamDenied.detail.upstream_detail_redacted,true);
   assert.equal(upstreamDenied.detail.audit_context.sender_type,'user');
@@ -154,11 +177,13 @@ try{
  const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(!names.includes('run_query_for_user'));assert(names.includes('export_query_to_excel_file'));assert(names.includes('validate_sql_for_user'));assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
  assertMetadata(payload(await p.call('search_metadata_snapshot',{query:'example',limit:1})));
+ await checkSiblingCandidate(p);
  const before=runs;const denied=await p.call('run_query_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',query_plan_id:'qplan_modes'});assert(JSON.stringify(denied).includes('isolated_delivery_required'));assert.equal(runs,before);assert(!JSON.stringify(denied).includes(row));
  assert.equal(payload(await p.call('inspect_registered_resources_for_user')).error_code,'resource_inspection_channel_unavailable');assert.equal(payload(await p.call('inspect_registered_resources_for_user',{base_id:'foreign'})).error_code,'invalid_resource_inspection_request');assert.equal(runs,before);assert.equal(models,0);await p.close();
  const capable={...caller,hostCapabilities:['result_delivery_receipt_only_v1']};
  const mixed=start('dual');
  assertMetadata(payload(await mixed.call('search_metadata_snapshot',{query:'example',limit:1},capable)));
+ await checkSiblingCandidate(mixed,capable);
  const [protectedValidation,legacyValidation]=await Promise.all([
   mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable),
   mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'}),

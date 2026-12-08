@@ -84,14 +84,20 @@ business source. A matching field label, a daily-looking table name, finer grain
 or a larger returned total is not proof that a source answers the question.
 
 - CK snapshot search reports `candidate_priority`, `candidate_table_count` and
-  `requires_confirmation`. The count includes all physical tables at the best
+  `requires_confirmation`. The count covers selectable families at the best
   matched priority, query coverage and field relevance tier before page limits,
   field caps and sibling display grouping; weaker lexical hits do not inflate this
   warning. `candidate_tables` gives at most ten table summaries independently of
   the row limit; `candidate_tables_truncated` discloses an incomplete summary.
   Narrow or expand metadata discovery when necessary, rather than treating that
   preview as complete. Candidates hidden by a small limit still count.
-  `selection_status=candidates_only`
+  Equivalent siblings with known source/backend/database identity share one
+  choice and follow the already confirmed business workflow without a separate
+  confirmation. Field-definition conflicts or missing source identity keep
+  physical candidates separate; `candidate_definition_conflict=true` still
+  requires resolving the conflict. `candidate_tables` preserves the physical
+  alternatives; this grouping does not choose a suffix or override business
+  dates. `selection_status=candidates_only`
   is never a user approval. A false flag means only that this multiple-table
   check found one candidate, not that its metric semantics are verified.
 - Compare candidate field definitions, business event/date versus snapshot date,
