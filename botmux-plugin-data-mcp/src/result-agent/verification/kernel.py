@@ -678,8 +678,10 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         return bool('{{' in rest or '}}' in rest or '```' in rest or re.search(r'^\s*\||!\s*\[|<\s*/?\s*(?:img|table|script|style|iframe)\b|javascript:|file://|https?://', normalized, re.M | re.I))
 
     if unsafe(text): errors.append({'kind': 'narrative', 'code': 'unsafe_narrative'})
-    if any((m[1], m[2]) not in values for m in REFERENCE.finditer(text)):
-        errors.append({'kind': 'narrative', 'code': 'missing_reference'})
+    for match in REFERENCE.finditer(text):
+        if (match[1], match[2]) not in values:
+            errors.append({'kind': 'narrative', 'code': 'missing_reference',
+                           **({'id': match[2]} if match[1] == 'fact' and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]{0,63}', match[2]) else {})})
     if errors and not partial:
         return {'status': 'repair', 'errors': errors, 'policy': POLICY}
     # Mark unavailable references before dropping their containing clauses.

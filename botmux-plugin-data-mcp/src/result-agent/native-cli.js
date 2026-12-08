@@ -566,6 +566,11 @@ async function runNativeResultTaskImpl(options,lifetime) {
         verified = await verifyQuantitativeCandidate({ candidate: finalText, envelope, source, files, outbound, taskId,
           python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs,
           signal: verificationAbort.signal, draftStage: 'initial', syntaxRepairBudget: options.syntaxRepairBudget,
+          contentRepairBudget: options.contentRepairBudget,
+          repairContent: options.repairQuantitativeContent ? async info => {
+            audit.modelRepairCount++;
+            return options.repairQuantitativeContent({...info,onRequest:()=>{audit.modelAttemptCount++;}});
+          } : undefined,
           repairSyntax: !audit.hostToolEffectsPossible && options.repairQuantitativeSyntax ? async info => {
             audit.modelRepairCount++;
             return options.repairQuantitativeSyntax({...info,onRequest:()=>{audit.modelAttemptCount++;}});

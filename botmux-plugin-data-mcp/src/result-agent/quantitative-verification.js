@@ -1,3 +1,4 @@
+import { numericRepairFeedback } from './numeric-content-repair.js';
 import { parseQuantitativeJson } from './json-syntax.js';
 import { safeNumericDrafts, safeNumericSourceAudit } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
@@ -46,7 +47,81 @@ export function assertQuantitativeSeal(authored) {
   }
 }
 
+const repairFeedback = Symbol('numericRepairFeedback');
+
 export async function verifyQuantitativeCandidate(options) {
+  const originalFiles = options.files ?? [];
+  const pinned = options.repairContent ? originalFiles.map(file => artifactHash(file.path)) : [];
+  const originalSourceHash = hash(options.source);
+  const initial = await verifyWithSyntaxAudit(options);
+  const feedback = initial[repairFeedback]; delete initial[repairFeedback];
+  const before = initial.audit.numericOmittedCount ?? 0;
+  const budget = options.contentRepairBudget ?? { used: false };
+  const withCounts = result => {
+    Object.assign(result.audit, { numericContentRepairs: budget.used ? 1 : 0,
+      numericOmittedBeforeRepair: budget.before ?? before,
+      numericOmittedAfterRepair: result.audit.numericOmittedCount ?? 0 });
+    return result;
+  };
+  const now = Date.now(), remaining = options.deadlineMs - now;
+  if (!options.repairContent || !before || !feedback.length || budget.used || remaining < 2) return withCounts(initial);
+  budget.used = true; budget.before = before;
+  // Bound the entire optional pass, including verification, to half the time
+  // still available. The other half keeps the sealed initial result deliverable.
+  const deadlineMs = now + Math.floor(remaining / 2);
+  const controller = new AbortController(); let timer, rejectWait;
+  const assertPinned = () => {
+    if (hash(options.source) !== originalSourceHash || originalFiles.some((file, i) => artifactHash(file.path) !== pinned[i]))
+      throw new Error('result_agent_numeric_artifact_changed');
+    assertQuantitativeSeal(initial);
+  };
+  const cleanGenerated = result => {
+    for (const file of result?.files ?? []) if (!originalFiles.some(original => original.path === file.path))
+      try { rmSync(file.path); } catch {}
+  };
+  const abort = () => { controller.abort(); rejectWait?.(new Error('result_agent_cli_stopped')); };
+  const timeout = new Promise((_, reject) => {
+    rejectWait = reject;
+    timer = setTimeout(() => { controller.abort(); reject(new Error('result_agent_model_request_timeout')); }, Math.max(1, deadlineMs - Date.now()));
+  });
+  options.signal?.addEventListener('abort', abort, { once: true });
+  if (options.signal?.aborted) abort();
+  const attempt = (async () => {
+    const candidate = await options.repairContent({ candidate: options.candidate, feedback, signal: controller.signal, deadlineMs });
+    if (controller.signal.aborted || Date.now() >= deadlineMs) throw new Error('result_agent_model_request_timeout');
+    assertPinned();
+    if (typeof candidate !== 'string') throw new Error('result_agent_model_request_failed');
+    const next = await verifyWithSyntaxAudit({ ...options, candidate, deadlineMs, signal: controller.signal,
+      repairSyntax: undefined, draftStage: 'repair' });
+    delete next[repairFeedback];
+    if (controller.signal.aborted) { cleanGenerated(next); throw new Error('result_agent_model_request_timeout'); }
+    // A malformed/empty revision is a failed repair, not a reason to replace
+    // an already deliverable first draft with a source-table fallback.
+    if (next.audit.numericDrafts.some(draft => draft.reasons.some(reason => ['invalid_candidate', 'no_deliverable_content'].includes(reason.code)))) {
+      cleanGenerated(next); throw new Error('result_agent_model_request_failed');
+    }
+    return next;
+  })();
+  try {
+    const next = await Promise.race([attempt, timeout]);
+    assertPinned();
+    next.audit = { ...initial.audit, ...next.audit, numericDrafts: safeNumericDrafts([...initial.audit.numericDrafts, ...next.audit.numericDrafts]) };
+    cleanGenerated(initial);
+    return withCounts(next);
+  } catch (error) {
+    try { assertPinned(); } catch (corrupt) { cleanGenerated(initial); throw corrupt; }
+    if (options.signal?.aborted || Date.now() >= options.deadlineMs || error.message === 'result_agent_parent_disconnected') {
+      cleanGenerated(initial); throw error;
+    }
+    initial.audit.numericDrafts = safeNumericDrafts([...initial.audit.numericDrafts,
+      { stage: 'repair', format: 'unavailable', status: 'failed', reasons: [{ kind: 'model', code: error.message === 'result_agent_model_request_timeout' ? 'model_request_timeout' : 'output_rejected' }] }]);
+    return withCounts(initial);
+  } finally {
+    clearTimeout(timer); options.signal?.removeEventListener('abort', abort);
+  }
+}
+
+async function verifyWithSyntaxAudit(options) {
   const syntaxDiagnostics = {};
   try { return await verifyCandidate({...options,syntaxDiagnostics}); }
   catch(error) {
@@ -179,7 +254,7 @@ async function verifyCandidate({ candidate, envelope, source, files, outbound, t
       const originalIndex = files.indexOf(accepted[index]);
       if (seal.files[index].digest !== attachmentSnapshots[originalIndex].digest) throw new Error('result_agent_numeric_artifact_changed');
     }
-    return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
+    return { markdown, files: combined, discardedFiles, quantitativeSeal: seal, [repairFeedback]: numericRepairFeedback(result.errors),
       audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
         numericSourceAudit: safeNumericSourceAudit(result.source_audit),
         numericOmittedCount: result.omitted_count ?? 0,
