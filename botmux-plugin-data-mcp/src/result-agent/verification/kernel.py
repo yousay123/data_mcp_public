@@ -92,9 +92,9 @@ def quotient(x, y, percent=False):
 
 
 def clean(value):
-    """Escape all source text before Markdown interpolation, including tokens."""
+    """Protect table structure and source tokens without escaping underscores/stars."""
     s = str(value).replace('\n', ' ').replace('\r', ' ')
-    for char in '\\`*_{}[]<>|!#':
+    for char in '\\`{}[]<>|!#':
         s = s.replace(char, '\\' + char)
     return s
 
