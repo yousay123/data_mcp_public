@@ -567,6 +567,7 @@ def test_example_metric_layer_order(tmp_path, monkeypatch):
     ("account_id", "合成账户编号"), ("fee_type", "合成费用类型"),
     ("amount_currency", "合成金额币种"), ("example_time", "合成示例时间"),
     ("example_status", "合成示例状态"),
+    ("example_rate", "合成示例比率"),
 ])
 def test_example_attribute_layers(tmp_path, monkeypatch, column, comment):
     rows = [_example_row(table=f"{layer}_example_df", column=column, column_comment=comment)
@@ -661,13 +662,53 @@ def test_example_field_quotas_are_independent_per_source(tmp_path, monkeypatch, 
         assert sum(row[key] == source for row in found["results"]) == 3
 
 
-@pytest.mark.parametrize("key", ["biz_definition", "table_comment", "column_comment", "priority"])
+@pytest.mark.parametrize("key", ["biz_definition", "column_comment", "priority"])
 def test_example_conflicting_sibling_metadata_is_preserved(tmp_path, monkeypatch, key):
     rows = [_example_row(table=f"dws_example_{suffix}", **{key: str(index)})
             for index, suffix in enumerate(("df", "di"), start=1)]
     found = _search_example(tmp_path, monkeypatch, rows)
     assert {r[key] for r in found["results"]} == {"1", "2"}
     assert all("sibling_tables" not in r for r in found["results"])
+
+
+def test_example_sibling_table_descriptions_survive_display_grouping(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", column=f"example_amount_{index}",
+                         table_comment=f"合成{suffix}表说明")
+            for suffix in ("df", "di", "hi") for index in range(4)]
+    rows.append(_example_row(table="ads_example_df"))
+    found = _search_example(tmp_path, monkeypatch, rows, limit=4)
+    assert [row["table_name"] for row in found["results"]] == [
+        "dws_example_df", "dws_example_df", "dws_example_df", "ads_example_df",
+    ]
+    for row in found["results"][:3]:
+        descriptions = [row] + row["sibling_metadata"]
+        assert {item["table_comment"] for item in descriptions} == {
+            f"合成{suffix}表说明" for suffix in ("df", "di", "hi")
+        }
+        assert {item["full_path"] for item in descriptions} == {
+            f"/example/dws_example_{suffix}/{row['column_name']}" for suffix in ("df", "di", "hi")
+        }
+
+
+def test_example_conflicting_siblings_consume_result_quota(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", column=f"example_amount_{index}",
+                         biz_definition=f"合成{suffix}字段定义")
+            for suffix in ("df", "di", "hi") for index in range(4)]
+    rows.append(_example_row(table="ads_example_df"))
+    found = _search_example(tmp_path, monkeypatch, rows, limit=10)
+    assert len(found["results"]) == 4
+    assert sum(row["table_name"].startswith("dws_") for row in found["results"]) == 3
+
+
+def test_example_metric_recall_never_combines_unrelated_metadata(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", column="other_amount",
+                     table_comment="样例目录", column_comment="其它金额"),
+        _example_row(table="ads_example_df", column="example_amount",
+                     table_comment="合成目录", column_comment="样例成功金额"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="样例金额")
+    assert [row["table_name"] for row in found["results"]] == ["ads_example_df"]
 
 
 def test_example_unsuffixed_table_is_not_a_snapshot_sibling(tmp_path, monkeypatch):

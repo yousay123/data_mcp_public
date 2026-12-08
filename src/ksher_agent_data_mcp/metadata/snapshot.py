@@ -256,13 +256,17 @@ def search_metadata_snapshot(
         row_priority = str(row.get("priority") or "").strip()
         if wanted_priority is not None and row_priority != wanted_priority:
             continue
-        haystack = " ".join(str(row.get(field) or "") for field in WHITELIST_FIELDS).casefold()
-        haystack += f" {row.get('database_name') or ''}.{row.get('table_name') or ''}".casefold()
-        score = sum(_term_matches(term, parts, haystack) for term, parts in term_parts)
+        column_text = " ".join(
+            str(row.get(field) or "") for field in ("column_name", "column_comment")
+        ).casefold()
+        row_texts = [str(row.get(field) or "").casefold() for field in WHITELIST_FIELDS]
+        row_texts += [column_text,
+                      f"{row.get('database_name') or ''}.{row.get('table_name') or ''}".casefold()]
+        score = sum(
+            any(_term_matches(term, parts, text) for text in row_texts)
+            for term, parts in term_parts
+        )
         if score:
-            column_text = " ".join(
-                str(row.get(field) or "") for field in ("column_name", "column_comment")
-            ).casefold()
             column_score = sum(
                 len(term) for term, parts in term_parts if _term_matches(term, parts, column_text)
             )
@@ -789,7 +793,7 @@ _METRIC_TEXT = re.compile(
     r"金额|笔数|数量|单量|总额|收入|成本|手续费|余额|损益|利润|费用|占比|比例|环比|同比|"
     r"(?:商户|用户|客户|订单|工单|人)数|"
     r"(?:^|[^a-z0-9])(?:amount|amt|cnt|count|num|sum|income|cost|fee|charge|balance|"
-    r"pnl|pct|ratio|rate|volume|total)(?=$|[^a-z0-9])",
+    r"pnl|pct|ratio|volume|total)(?=$|[^a-z0-9])",
     re.IGNORECASE,
 )
 _ATTRIBUTE_NAME = re.compile(
@@ -798,7 +802,7 @@ _ATTRIBUTE_NAME = re.compile(
 _ATTRIBUTE_COMMENT = re.compile(r"(?:名称|编号|编码|状态|类型|时间|日期|币种|单位)$")
 _METRIC_QUERY = re.compile(r"^([\u3400-\u9fff]{2,}?)(金额|笔数|数量|单量|收入|余额|手续费)$")
 _FAMILY_SUFFIX = re.compile(r"_(?:df|di|hi)$", re.IGNORECASE)
-_FAMILY_COLUMN_LIMIT = 3
+_FAMILY_RESULT_LIMIT = 3
 
 
 def _metric_query_parts(term: str) -> tuple[str, ...]:
@@ -837,21 +841,27 @@ def _diversify_matches(
     rows: list[dict[str, Any]], limit: int, terms: set[str]
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
-    fields_by_family: dict[tuple[str, ...], set[str]] = {}
+    rows_by_family: dict[tuple[str, ...], int] = {}
     equivalent: dict[tuple[Any, ...], dict[str, Any]] = {}
     named = {term.replace("`", "").strip('"') for term in terms}
     for row in rows:
         family = _table_family(row)
         table = str(row.get("table_name") or "")
-        column = str(row.get("column_name") or "")
-        # Retain conflicting definitions, comments, priorities and classifications
-        # as separate candidates. Suffixes alone never establish equivalence.
+        # Fold only equivalent field metadata. Preserve per-table descriptions
+        # and paths alongside siblings so display grouping cannot erase grain.
         signature = (family, tuple(
             str(row.get(field) or "") for field in WHITELIST_FIELDS
-            if field not in {"table_name", "full_path"}
+            if field not in {"table_name", "full_path", "table_comment"}
         ))
         kept = equivalent.get(signature)
         if kept is not None:
+            descriptor = {key: row.get(key) for key in (
+                "table_name", "table_comment", "full_path"
+            )}
+            if any(descriptor[key] != kept.get(key) for key in descriptor):
+                metadata = kept.setdefault("sibling_metadata", [])
+                if descriptor not in metadata:
+                    metadata.append(descriptor)
             if table != kept["table_name"]:
                 siblings = kept.setdefault("sibling_tables", [])
                 if table not in siblings:
@@ -864,10 +874,10 @@ def _diversify_matches(
             table.casefold(), family[-1].casefold(),
             f"{database}.{table}".casefold(), f"{database}.{family[-1]}".casefold(),
         }))
-        columns = fields_by_family.setdefault(family, set())
-        if not table_named and column not in columns and len(columns) >= _FAMILY_COLUMN_LIMIT:
+        count = rows_by_family.get(family, 0)
+        if not table_named and count >= _FAMILY_RESULT_LIMIT:
             continue
-        columns.add(column)
+        rows_by_family[family] = count + 1
         item = dict(row)
         equivalent[signature] = item
         results.append(item)
