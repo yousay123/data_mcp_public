@@ -10,10 +10,10 @@ for(const item of numericRealCases.filter(c=>c.expected.amountTotal)) {
  assert.equal(cents,3500);
 }
 const accepted=acceptanceRecord('daily',{audit:{numericDrafts:[{stage:'initial',status:'verified'}],numericStatus:'verified'}},null,1);
-assert.equal(accepted.firstDraftAccepted,true);assert.equal(accepted.failureCardExpected,false);
+assert.equal(accepted.firstDraftComplete,true);assert.equal(accepted.firstDraftAccepted,true);assert.equal(accepted.failureCardExpected,false);
 const partial=reason=>acceptanceRecord('daily',{audit:{numericDrafts:[{stage:'initial',format:'json',status:'partial',reasons:reason?[{kind:'narrative',code:'unbound_quantitative_text'}]:[]}],numericStatus:'partial'}},null,1);
 assert.equal(partial(true).firstDraftAccepted,false,'filtered invalid content is not first-draft acceptance');
-assert.equal(partial(false).firstDraftAccepted,true,'source incompleteness alone does not invalidate the draft');
+assert.equal(partial(false).firstDraftComplete,false,'incomplete source is not full passage');assert.equal(partial(false).firstDraftAccepted,true,'source incompleteness alone does not invalidate the draft');
 const noDraft=acceptanceRecord('daily',null,{resultAgentAudit:{numericDrafts:[{stage:'initial',format:'unavailable',status:'failed'}]}},1);
 assert.equal(noDraft.firstDraftSeen,false);assert.equal(noDraft.firstDraftAccepted,null);
 const unavailable=acceptanceRecord('daily',null,{resultAgentAudit:{}},2);

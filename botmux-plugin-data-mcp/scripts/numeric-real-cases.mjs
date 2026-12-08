@@ -25,6 +25,7 @@ export function acceptanceRecord(id,result,error,elapsedMs) {
   'result_agent_timeout','result_agent_numeric_validation_failed','result_agent_context_budget_exceeded','result_agent_cli_turn_failed',
   'result_agent_cli_snapshot_failed','result_agent_parent_disconnected','result_agent_token_budget_unavailable','result_agent_numeric_verifier_failed']);
  return {case:id,completed,elapsedMs,firstDraftSeen:!!first,
+  firstDraftComplete:first?first.status==='verified':null,
   firstDraftAccepted:first?['verified','partial','not_applicable'].includes(first.status)&&!first.reasons?.length:null,
   modelRepairCount:Number.isSafeInteger(audit.modelRepairCount)?audit.modelRepairCount:0,
   programRecovery:!!audit.numericModelFailure,

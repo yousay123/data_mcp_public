@@ -22,8 +22,8 @@ try {
  assert(good.markdown.includes('0.30'));assertQuantitativeSeal(good);
  appendQuantitativeStorageNotice(good);assertQuantitativeSeal(good);
  assert.throws(()=>assertQuantitativeSeal({...good,markdown:good.markdown+'999'}),/numeric_seal_changed/);
- const wrong={...base,markdown:'只有 999 '+base.markdown};
- await assert.rejects(verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)}),/numeric_validation_failed/);
+ const wrong={...base,markdown:'只有 999.99 '+base.markdown};
+ const marked=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)});assert(marked.markdown.includes('只有 （未核验）'));assertQuantitativeSeal(marked);
  const partial=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong),partial:true});
  assert(partial.markdown.includes('0.30'));assert(!partial.markdown.includes('999'));assert.equal(partial.quantitativeSeal.status,'partial');
  const fallback=await verifyQuantitativeCandidate({...args,candidate:'{}',partial:true,draftStage:'repair'});
@@ -32,7 +32,7 @@ try {
  assert.deepEqual(fallback.audit.numericDrafts,[{stage:'repair',format:'json',status:'partial',reasons:[{kind:'candidate',code:'invalid_candidate'}]}]);
  const fenced=await verifyQuantitativeCandidate({...args,candidate:'```json\n'+JSON.stringify(base)+'\n```'});
  assert(fenced.markdown.includes('0.30'));assert.equal(fenced.audit.numericDrafts[0].format,'fenced_json');
- const prose=await verifyQuantitativeCandidate({...args,candidate:'请核实口径。999。',partial:true});
+ const prose=await verifyQuantitativeCandidate({...args,candidate:'请核实口径。999.99。',partial:true});
  assert(prose.markdown.includes('请核实口径'));assert(!prose.markdown.includes('999'));assert.equal(prose.audit.numericDrafts[0].format,'markdown');
  const malformed=await verifyQuantitativeCandidate({...args,candidate:'{"markdown":',partial:true});
  assert.equal(malformed.audit.numericDrafts[0].format,'invalid_json');assertQuantitativeSeal(malformed);
@@ -46,7 +46,7 @@ try {
  assert.equal(incomplete.quantitativeSeal.status,'partial');assert(incomplete.markdown.includes('结果不完整'));assert(!incomplete.markdown.includes('已核验数据图'));
  assert(incomplete.markdown.includes('观察如下。\n\n| '));assert(/\n\n!\[结果不完整的数据图\]/.test(incomplete.markdown));assertQuantitativeSeal(incomplete);
  const qualitative=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify({schema_version:1,markdown:'这是需要进一步解释的现象。1月范围尚待确认。请核实口径。'}),partial:true});
- assert.equal(qualitative.quantitativeSeal.status,'partial');assert(qualitative.markdown.includes('这是需要进一步解释的现象'));assert(!qualitative.markdown.includes('1月'));assertQuantitativeSeal(qualitative);
+ assert.equal(qualitative.quantitativeSeal.status,'not_applicable');assert(qualitative.markdown.includes('这是需要进一步解释的现象'));assert(qualitative.markdown.includes('1月'));assertQuantitativeSeal(qualitative);
  const fake=join(root,'slow-python');
  writeFileSync(fake,`#!/bin/sh\nexec '${args.python.replaceAll("'","'\\''")}' -c 'import time;time.sleep(30)'\n`,{mode:0o700});
  const runningAbort=new AbortController();
@@ -63,12 +63,28 @@ try {
  execFileSync(args.python,['-c','from PIL import Image;import sys;Image.new("RGB",(2,2),"white").save(sys.argv[1])',image]);
  const wrapper=join(race,'delayed-python');
  writeFileSync(wrapper,`#!/usr/bin/env python3\nimport pathlib,time,os,sys\npathlib.Path(${JSON.stringify(mark)}).write_text('started')\nwhile not pathlib.Path(${JSON.stringify(release)}).exists():time.sleep(.01)\nos.execvp(${JSON.stringify(args.python)},[${JSON.stringify(args.python)}]+sys.argv[1:])\n`,{mode:0o700});
- const withChart={...base,markdown:base.markdown+' {{chart:c}}',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
+ const withChart={...base,markdown:base.markdown+' {{chart:c}} ![custom](custom.png)',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
  const pending=verifyQuantitativeCandidate({...args,candidate:JSON.stringify(withChart),outbound:race,python:wrapper,files:[{path:image,filename:'custom.png',type:'chart'}]});
  for(let i=0;i<150&&!existsSync(mark);i++)await new Promise(r=>setTimeout(r,20));
  assert(existsSync(mark));writeFileSync(image,'not an image: amount=999999');writeFileSync(release,'go');
  await assert.rejects(pending,/numeric_artifact_changed/);
  assert(!readdirSync(race).some(name=>name.startsWith('result-agent-')),'late seal failure must clean generated chart');
+ // Program-chart presence plus explicit reference decides attachment reuse.
+ const custom=join(root,'special.png');
+ execFileSync(args.python,['-c','from PIL import Image;import sys;Image.new("RGB",(2,2),"white").save(sys.argv[1])',custom]);
+ const imageFile={path:custom,filename:'special.png',type:'chart'};
+ const chartCandidate={...base,markdown:base.markdown+' {{chart:c}}',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
+ for (const reference of ['', '![特殊图](special.png)', '[Image omitted] [特殊图](special.png)']) {
+   const result=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify({...chartCandidate,markdown:chartCandidate.markdown+' '+reference}),files:[imageFile]});
+   assert.equal(result.files.length,reference?2:1);
+   assert.equal(result.audit.numericOmittedImages,reference?0:1);
+   assert.equal(result.markdown.includes('图表未经程序核验'),!!reference);
+   assert.equal(result.markdown.includes('special.png'),!!reference);
+   if(reference)assert.equal(result.markdown.match(/\(special.png\)/g).length,1,'explicit image is not appended again');
+   assertQuantitativeSeal(result);
+ }
+ const specialOnly=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify(base),files:[imageFile]});
+ assert.equal(specialOnly.files.length,1);assert(specialOnly.markdown.includes('图表未经程序核验'));assertQuantitativeSeal(specialOnly);
  const failure=userFailureMarkdown({error_code:'result_agent_numeric_validation_failed'});
  assert(failure.includes('numeric_verification'));assert(!failure.includes('已完成核验'));
  console.log('numeric boundary: app/protection opt-in, independent Decimal, bounded partial/failure, deadline/cancel, trusted notice and file/body mutation passed');

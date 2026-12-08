@@ -30,7 +30,7 @@ async function scenario(mode,extra={}){
    calls++;assert.equal(options.numericRepair,undefined,'no numeric rewrite protocol');
    const code={request_failed:'result_agent_model_request_failed',request_timeout:'result_agent_model_request_timeout',overall_timeout:'result_agent_timeout',cancelled:'result_agent_cli_stopped',auth:'result_agent_http_403',generic:'result_agent_claude_inference_failed',verifier_failed:'result_agent_numeric_verifier_failed'}[mode];
    if(code)throw Object.assign(new Error(code),{resultAgentAudit:extra.effects?{hostToolEffectsPossible:true}:{}});
-   const candidate=mode==='invalid'?'{"markdown":':JSON.stringify({schema_version:1,markdown:mode==='bad'?'安全的摘要。错误数字999。{{fact:sum}}':'{{fact:sum}}',facts:{sum:{expression:{op:'sum',input:{op:'source'},column:'amount'}}}});
+   const candidate=mode==='invalid'?'{"markdown":':JSON.stringify({schema_version:1,markdown:mode==='bad'?'安全的摘要。错误数字999.99。{{fact:sum}}':'{{fact:sum}}',facts:{sum:{expression:{op:'sum',input:{op:'source'},column:'amount'}}}});
    try{return await verifyQuantitativeCandidate({candidate,envelope,source,files:[],outbound:root,taskId:options.taskId,python:quantitativeTestPython(),deadlineMs:config.deadlineMs,partial:true});}
    catch(error){error.resultAgentAudit={numericStatus:'failed',numericDrafts:error.numericDrafts};throw error;}
   }});

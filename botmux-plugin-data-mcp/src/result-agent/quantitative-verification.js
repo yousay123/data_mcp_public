@@ -29,7 +29,7 @@ function artifactSnapshot(path) {
 const artifactHash = path => artifactSnapshot(path).digest;
 
 export function sealQuantitativeResult(markdown, files, source, status) {
-  return { policy, sourceHash: hash(source), bodyHash: hash(markdown), status, verifiedScope: 'bound-facts-tables-charts',
+  return { policy, sourceHash: hash(source), bodyHash: hash(markdown), status, verifiedScope: 'numeric-source-only',
     files: files.map(file => ({ path: file.path, filename: file.filename, digest: artifactHash(file.path) })) };
 }
 
@@ -38,7 +38,7 @@ export function sealQuantitativeResult(markdown, files, source, status) {
 export function assertQuantitativeSeal(authored) {
   const seal = authored.quantitativeSeal;
   if (!seal) return;
-  if (seal.policy !== policy || (!['verified', 'partial', 'not_applicable'].includes(seal.status) || seal.verifiedScope !== 'bound-facts-tables-charts') || seal.bodyHash !== hash(authored.markdown)
+  if (seal.policy !== policy || (!['verified', 'partial', 'not_applicable'].includes(seal.status) || seal.verifiedScope !== 'numeric-source-only') || seal.bodyHash !== hash(authored.markdown)
     || seal.files.length !== authored.files.length || seal.files.some((entry, i) => entry.path !== authored.files[i].path
       || entry.filename !== authored.files[i].filename || entry.digest !== artifactHash(entry.path))) {
     throw new Error('result_agent_numeric_seal_changed');
@@ -59,7 +59,8 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
   }
   const attachmentSnapshots = files.map(file => artifactSnapshot(file.path));
   const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
-  const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: trustedResourceUrls });
+  const localImages = files.map(file => encodeURIComponent(file.filename));
+  const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: [...trustedResourceUrls, ...localImages] });
   const result = await new Promise((resolve, reject) => {
     // A fresh allowlisted env ignores task/user PYTHONPATH. Only shipped trusted code is imported;
     // charts.py is imported explicitly by kernel.py from its own directory.
@@ -106,18 +107,32 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     }
     // Existing arbitrary outputs remain available. They are not certified by a
     // model-provided ledger/hash and cannot silently inherit the verified badge.
-    const accepted = files.filter((file,index)=>result.image_attachments.includes(index));
-    const discardedFiles = files.filter((file,index)=>!result.image_attachments.includes(index));
+    // Only explicit Markdown destinations count as references, never a bare
+    // filename or a substring. Use the retained body, before appending images.
+    const referenced = file => {
+      const targets = new Set([file.filename, encodeURIComponent(file.filename)]);
+      return [...markdown.matchAll(/!?\[[^\]\r\n]*\]\(<?([^\s<>]+)>?(?:[ \t]+["'][^\r\n]*["'])?\)/g)]
+        .some(match => targets.has(match[1]));
+    };
+    const images = files.filter((file,index)=>result.image_attachments.includes(index));
+    const omittedImages = generated.length ? images.filter(file=>!referenced(file)) : [];
+    const accepted = images.filter(file=>!omittedImages.includes(file));
+    const discardedFiles = files.filter(file=>!accepted.includes(file));
+    // Even omitted files must not be mutated after the verifier's snapshot.
+    files.forEach((file,index)=>{
+      if(artifactHash(file.path)!==attachmentSnapshots[index].digest) throw new Error('result_agent_numeric_artifact_changed');
+    });
     for (const file of accepted) {
       const safeName = file.filename.replace(/[\\`*_{}[\]<>|!#]/g, '\\$&').replace(/[\r\n]/g,' ');
-      markdown += `\n\n图表未经程序核验：${safeName}\n\n![未核验图表](${encodeURIComponent(file.filename)})`;
+      markdown += `\n\n图表未经程序核验：${safeName}`;
+      if (!referenced(file)) markdown += `\n\n![未核验图表](${encodeURIComponent(file.filename)})`;
     }
-    if(discardedFiles.length)markdown += '\n\n所请求的自由附件尚未接入程序核验，未交付；已保留可核验的正文及表格。原样 Excel 可使用现有服务端导出路径。';
+    if(discardedFiles.some(file=>!omittedImages.includes(file)))markdown += '\n\n所请求的自由附件尚未接入程序核验，未交付；已保留可核验的正文及表格。原样 Excel 可使用现有服务端导出路径。';
     const combined = [...accepted, ...generated];
     if (new Set(combined.map(file=>file.filename)).size !== combined.length) throw new Error('result_agent_numeric_artifact_invalid');
     if (combined.length > 6 || combined.reduce((n, file) => n + fstatFileSize(file.path), 0) > 16*1024*1024) throw new Error('result_agent_numeric_artifact_capacity');
     if (markdown.length > 50000) throw new Error('result_agent_numeric_artifact_capacity');
-    const certificationStatus = files.length ? 'partial' : result.status;
+    const certificationStatus = accepted.length || discardedFiles.some(file=>!omittedImages.includes(file)) ? 'partial' : result.status;
     const seal = sealQuantitativeResult(markdown, combined, source, certificationStatus);
     for (let index = 0; index < accepted.length; index++) {
       const originalIndex = files.indexOf(accepted[index]);
@@ -125,7 +140,7 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     }
     return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
       audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
-        numericCharts: generated.length, numericUnverifiedFiles: files.length, numericDrafts } };
+        numericCharts: generated.length, numericUnverifiedFiles: accepted.length, numericOmittedImages: omittedImages.length, numericDrafts } };
   } catch (error) {
     for (const file of generated) try { rmSync(file.path); } catch {}
     throw error;

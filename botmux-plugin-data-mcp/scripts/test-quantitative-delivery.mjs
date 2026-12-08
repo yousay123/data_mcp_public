@@ -32,10 +32,10 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
- if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='999。';}
+ if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999.99。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
+ if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='{{fact:missing}}';}
  if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
- const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
+ const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999.99。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
  res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
@@ -74,7 +74,7 @@ try{
   }else if(mode==='markdown'){
    assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('999'));
   }else if(mode==='qualitative'){
-   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
+   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
   }else{
    assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('999'));assert(!delivery.markdown.includes('outside.invalid'));
    if(mode==='partial')assert(delivery.markdown.includes('安全的摘要'));

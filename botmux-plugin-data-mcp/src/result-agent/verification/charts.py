@@ -32,7 +32,7 @@ def build_figure(binding):
             ax = main if not axes else main.twinx()
             if axes: ax.spines['right'].set_position(('outward', 60 * (len(axes)-1)))
             axes[key] = ax
-            ax.set_ylabel(binding['labels'][col] + '（单位未确认）' if unit.startswith('原字段单位：') or not unit else unit)
+            ax.set_ylabel(binding['labels'][col])
         ax = axes[key]
         values = [math.nan if r[col] is None else float(Decimal(str(r[col]))) for r in rows]
         label = binding['labels'][col]
