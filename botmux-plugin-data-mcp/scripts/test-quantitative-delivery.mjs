@@ -75,7 +75,7 @@ try{
   if(mode==='cli_crash'){
    assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
   }else if(mode==='fail'){
-   assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));assert(delivery.markdown.includes('3.20'));assert(!delivery.markdown.includes('999'));
+   assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(!delivery.markdown.includes('2.10'));assert(!delivery.markdown.includes('（未核验）'));assert(!delivery.markdown.includes('999'));
   }else if(mode==='broken'||mode==='empty'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));
   }else if(mode==='markdown'){
@@ -102,6 +102,12 @@ try{
   const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('amount 合计'));
   const traces=text.trim().split('\n').map(JSON.parse).filter(e=>e.numeric_verification?.numericDrafts?.length).map(e=>e.numeric_verification);
   assert(traces.length,'numeric draft diagnostics must persist into the host audit');
+  assert(traces.some(e=>e.numericSourceAudit?.count>0),'source summaries must persist through the actual worker/server/store path');
+  assert(traces.some(e=>e.numericOmittedCount>0),'omission counts must persist without original values');
+  assert(traces.filter(e=>e.numericSourceAudit).every(e=>
+   Object.keys(e.numericSourceAudit).sort().join(',')==='count,hash,kinds'
+   && /^[a-f0-9]{64}$/.test(e.numericSourceAudit.hash)
+   && e.numericSourceAudit.kinds.every(kind=>['source','fact','table','chart'].includes(kind))));
   assert(traces.every(e=>e.numericDrafts.every(d=>d.stage!=='repair')),'no model rewrite stage');
   assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='inference_failed')),'CLI failure must retain unavailable-draft diagnostics in actual runtime/store');
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
@@ -113,5 +119,9 @@ try{
  assert(!JSON.stringify(safe).includes(sentinel));assert.equal(safe.numericDrafts[0].reasons.length,1);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:sentinel,format:'json',status:'repair'}]}).numericDrafts.length,0);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:Array(30).fill(safe.numericDrafts[0])}).numericDrafts.length,4);
+ const sourceAudit=safeQuantitativeAudit({numericStatus:'verified',numericSourceAudit:{kinds:['fact',sentinel],count:1,hash:'a'.repeat(64),text:sentinel}});
+ assert.deepEqual(sourceAudit.numericSourceAudit,{kinds:['fact'],count:1,hash:'a'.repeat(64)});
+ assert(!JSON.stringify(sourceAudit).includes(sentinel));
+ assert(!safeQuantitativeAudit({numericStatus:'verified',numericSourceAudit:{kinds:['fact'],count:1,hash:sentinel}}).numericSourceAudit);
  console.log('numeric MCP: single draft, partial/failure host cards, no extra SQL, follow-up and receipt/audit isolation passed');
 }finally{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

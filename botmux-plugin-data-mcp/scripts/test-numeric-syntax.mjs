@@ -37,7 +37,7 @@ try {
  const valid=await verifyQuantitativeCandidate({...args(),candidate,repairSyntax});
  assert.equal(calls,0);assertQuantitativeSeal(valid);
  const badNumber=await verifyQuantitativeCandidate({...args(),candidate:JSON.stringify({schema_version:1,markdown:'数字999.99。'}),repairSyntax});
- assert.equal(calls,0);assert(badNumber.markdown.includes('（未核验）'));
+ assert.equal(calls,0);assert(!badNumber.markdown.includes('（未核验）'));assert.equal(badNumber.audit.numericOmittedCount,1);
  const budget={used:false};
  const corrected=await verifyQuantitativeCandidate({...args(),repairSyntax,syntaxRepairBudget:budget});
  assert.equal(calls,1);assert.equal(corrected.audit.numericStatus,'verified');assert.equal(corrected.audit.numericSyntaxRepairs,1);

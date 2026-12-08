@@ -15,6 +15,38 @@ DATE_OR_REFERENCE = re.compile(
     r'(?<![0-9])[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?![0-9])'
     r'|\{\{(?:fact|table|chart):[a-zA-Z][a-zA-Z0-9_]{0,63}\}\}')
 SCALES = {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}
+OMISSION = '\ufdd0numeric_omission\ufdd1'
+FORMAT_OR_MARKER = re.compile(r'（未核验）|\(未核验\)|' + NUMBER.pattern)
+
+
+def remove_omissions(text, preserved=()):
+    """Drop clauses containing unavailable numbers, never edit letters/units."""
+    if OMISSION not in text: return text
+    # Artifact references are separate display nodes, not numeric claims.
+    if preserved:
+        pattern = '(' + '|'.join(re.escape(node) for node in preserved) + ')'
+        return ''.join(part if part in preserved else remove_omissions(part)
+                       for part in re.split(pattern, text))
+    paragraphs = []
+    for paragraph in re.split(r'\n[ \t]*\n', text):
+        kept, start, depth = [], 0, 0
+        for at, char in enumerate(paragraph):
+            if char in '(（': depth += 1
+            elif char in ')）': depth = max(0, depth - 1)
+            # Keep a parenthesized phrase together, so dropping one clause
+            # cannot leave a dangling closing bracket in another clause.
+            if char == '\n' or (char in '，；、。' and not depth):
+                clause = paragraph[start:at + 1]
+                if OMISSION not in clause: kept.append(clause)
+                start = at + 1
+                if char == '\n': depth = 0
+        tail = paragraph[start:]
+        if OMISSION not in tail: kept.append(tail)
+        retained = ''.join(kept).rstrip()
+        if retained.endswith(('，', '；', '、')):
+            retained = retained[:-1] + ('。' if paragraph.rstrip().endswith('。') else '')
+        if retained.strip(): paragraphs.append(retained)
+    return '\n\n'.join(paragraphs)
 
 
 def numeric(value):
@@ -69,7 +101,7 @@ class NumericSources:
 
 
 def replace_unmatched(text, sources, resources=()):
-    """Replace just unmatched formatted numbers; leave all surrounding prose."""
+    """Mark unmatched formatted numbers for clause omission."""
     # Dates and protocol references are metadata. Resource strings have already
     # passed the caller's URL allowlist and must not be rewritten bytewise.
     protected = [(m.start(), m.end()) for m in DATE_OR_REFERENCE.finditer(text)]
@@ -83,7 +115,7 @@ def replace_unmatched(text, sources, resources=()):
         nonlocal unmatched
         if any(match.start() < end and match.end() > start for start, end in protected): return match[0]
         sources.checked += 1
-        if sources.matches(match): return match[0]
+        if match['value'] is not None and sources.matches(match): return match[0]
         unmatched += 1
-        return '（未核验）'
-    return NUMBER.sub(replace, text), unmatched
+        return OMISSION
+    return FORMAT_OR_MARKER.sub(replace, text), unmatched
