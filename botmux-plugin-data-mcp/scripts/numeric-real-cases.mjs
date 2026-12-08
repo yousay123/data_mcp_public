@@ -28,6 +28,8 @@ export function acceptanceRecord(id,result,error,elapsedMs) {
   firstDraftComplete:first?first.status==='verified':null,
   firstDraftAccepted:first?['verified','partial','not_applicable'].includes(first.status)&&!first.reasons?.length:null,
   modelRepairCount:Number.isSafeInteger(audit.modelRepairCount)?audit.modelRepairCount:0,
+  syntaxRepairCount:Number.isSafeInteger(audit.numericSyntaxRepairs)?audit.numericSyntaxRepairs:0,
+  contentRepairCount:Math.max(0,(audit.modelRepairCount||0)-(audit.numericSyntaxRepairs||0)),
   programRecovery:!!audit.numericModelFailure,
   tableFallback:result?.markdown?.includes('分析部分未能通过核验')===true,
   failureCardExpected:!completed, failureCode:completed?null:failureCodes.has(error?.message)?error.message:'other',

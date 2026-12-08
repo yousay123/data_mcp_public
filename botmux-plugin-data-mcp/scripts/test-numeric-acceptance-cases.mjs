@@ -21,4 +21,6 @@ assert.equal(unavailable.failureCode,'other');assert.equal(unavailable.firstDraf
 const recovered=acceptanceRecord('daily',{markdown:'分析部分未能通过核验',audit:{numericModelFailure:'result_agent_model_request_failed',modelRepairCount:0,numericDrafts:[{stage:'initial',status:'repair'}],numericStatus:'partial'}},null,3);
 assert.equal(recovered.firstDraftAccepted,false);assert(recovered.programRecovery);assert(recovered.tableFallback);assert.equal(recovered.modelRepairCount,0);
 assert.equal(acceptanceRecord('daily',null,new Error('PRIVATE_ARBITRARY_ERROR_TEXT'),1).failureCode,'other');
+const syntax=acceptanceRecord('daily',{audit:{modelRepairCount:1,numericSyntaxRepairs:1}},null,2);
+assert.equal(syntax.modelRepairCount,1);assert.equal(syntax.syntaxRepairCount,1);assert.equal(syntax.contentRepairCount,0);
 console.log('real acceptance case definitions and report classification passed; NO real model was invoked by this unit test');

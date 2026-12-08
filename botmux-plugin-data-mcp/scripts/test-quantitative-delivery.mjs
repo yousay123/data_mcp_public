@@ -14,7 +14,7 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
-let mode='good', calls=0, queryCalls=0;
+let mode='good', calls=0, queryCalls=0, syntaxCalls=0;
 const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,
  columns:[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}],
  rows:[{date:'2001-01-01',amount:'2.10',private:sentinel},{date:'2001-01-02',amount:'3.20',private:sentinel}],
@@ -24,6 +24,12 @@ const server=createServer(async(req,res)=>{
  res.setHeader('content-type','application/json');
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
+ if(req.url==='/v1/chat/completions'){
+  syntaxCalls++;const repair=JSON.parse(body);assert.equal(repair.tools,undefined);
+  const info=JSON.parse(repair.messages.at(-1).content);assert(info.offset===null || Number.isSafeInteger(info.offset));
+  const corrected=mode==='syntax_ok'?info.candidate.slice(0,-1):info.candidate;
+  res.end(JSON.stringify({choices:[{message:{content:corrected},finish_reason:'stop'}]}));return;
+ }
  calls++;
  const request=JSON.parse(body);
  assert(request.prompt.includes('Write the final quantitative candidate JSON'));
@@ -32,10 +38,11 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
+ if(mode==='single_ref')candidate.markdown=candidate.markdown.replaceAll('{{','{').replaceAll('}}','}');
  if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999.99。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
  if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='{{fact:missing}}';}
  if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
- const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999.99。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
+ const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999.99。':mode==='syntax_ok'?JSON.stringify(candidate)+'}':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
  res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
@@ -59,8 +66,8 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
-  calls=0;const before=queryCalls;const result=await run();
+ for(mode of ['good','syntax_ok','single_ref','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
+  calls=0;syntaxCalls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;
@@ -80,8 +87,10 @@ try{
    if(mode==='partial')assert(delivery.markdown.includes('安全的摘要'));
 
   }
+  if(mode==='single_ref')assert(!/\{(?:fact|table|chart):/.test(delivery.markdown),'single-brace references must not reach the user');
   assert.equal(queryCalls-before,1,'repair must not requery');
-  assert.equal(calls,1,'exactly one draft, no numeric rewrite');
+  assert.equal(calls,1,'exactly one native draft');
+  assert.equal(syntaxCalls,['broken','syntax_ok'].includes(mode)?1:0,'only malformed JSON gets one syntax request');
  }
  mode='good';calls=0;const before=queryCalls;
  const continued=await run('continue_query_result_for_user');

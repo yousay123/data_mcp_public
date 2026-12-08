@@ -596,4 +596,49 @@ class Kernel(unittest.TestCase):
             self.assertEqual(result['markdown'].count(marker),2)
             self.assertIn('| day |',result['markdown'])
 
+    def test_single_brace_references_resolve_or_are_removed_without_leaking(self):
+        candidate=doc()
+        candidate['markdown']='摘要。{fact:peak}\n\n{table:t}\n\n{chart:c}'
+        candidate['tables']={'t':{'expression':SOURCE}}
+        candidate['charts']={'c':{'expression':SOURCE,'x':'day','series':[{'column':'amount','kind':'line'}]}}
+        result=evaluate(envelope,candidate)
+        self.assertEqual(result['status'],'verified')
+        self.assertEqual(result['fact_count'],1);self.assertEqual(result['table_count'],1);self.assertEqual(len(result['charts']),1)
+        self.assertIn('264.00',result['markdown'])
+        for marker in ['{fact:', '{table:', '{chart:']:self.assertNotIn(marker,result['markdown'])
+        for missing in ['{fact:missing}', '{table:invalid-key}', '{chart:missing}']:
+            result=evaluate(envelope,{'schema_version':1,'markdown':'保留摘要。\n\n坏引用'+missing+'。\n\n保留建议。'},True)
+            self.assertEqual(result['status'],'partial')
+            self.assertIn('保留摘要',result['markdown']);self.assertIn('保留建议',result['markdown'])
+            self.assertNotIn(missing,result['markdown'])
+
+    def test_partial_join_keeps_headings_and_unpaired_strong_does_not_swallow_prose(self):
+        for marker in ['**','__']:
+            candidate={'schema_version':1,'markdown':'未配对 '+marker+'摘要。\n\n{{table:bad}}\n## 每日概况\n\n继续说明。',
+                       'tables':{'bad':{'expression':{'op':'unsupported'}}}}
+            result=evaluate(envelope,candidate,True)
+            self.assertEqual(result['status'],'partial')
+            self.assertIn('摘要。\n\n## 每日概况\n\n继续说明。',result['markdown'])
+            self.assertNotIn('分析部分未能通过核验',result['markdown'])
+            self.assertNotIn('。##',result['markdown'])
+        # A delimiter in a later paragraph cannot close an earlier stray one.
+        candidate={'schema_version':1,'markdown':'开头 **未配对。\n\n删除{{fact:missing}}。\n\n**完整摘要。\n完整说明。**\n\n## 后续建议'}
+        result=evaluate(envelope,candidate,True)
+        self.assertIn('**完整摘要。\n完整说明。**',result['markdown'])
+        self.assertIn('\n\n## 后续建议',result['markdown'])
+        self.assertNotIn('分析部分未能通过核验',result['markdown'])
+
+    def test_extrema_dimensions_only_show_values_and_nested_scope_notes_deduplicate(self):
+        source={'manifest':{'columns':[{'name':'day','type':'Date'},{'name':'a','type':'Decimal(18,2)'}]},
+                'rows':[{'day':'2037-04-01','a':'3.25'},{'day':'2037-04-02','a':'7.50'}]}
+        peak=Engine(source).fact(aggregate('argmax','a',dimensions=['day']))
+        self.assertEqual(render_fact(peak,{}),'7.50（2037-04-02）')
+        filtered={'op':'filter','input':SOURCE,'condition':{'op':'ge','column':'a','value':'3.00'}}
+        branch=aggregate('sum','a',filtered)
+        nested={'op':'divide','left':{'op':'subtract','left':{'op':'add','left':branch,'right':aggregate('sum','a')},'right':branch},'right':branch}
+        result=evaluate(source,{'schema_version':1,'markdown':'结果 {{fact:x}}。','facts':{'x':{'expression':nested}}})
+        self.assertEqual(result['status'],'verified')
+        self.assertEqual(result['markdown'].count('筛选：'),1)
+        self.assertNotIn('左项：',result['markdown']);self.assertNotIn('右项：',result['markdown'])
+
 if __name__=='__main__': unittest.main()

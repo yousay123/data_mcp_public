@@ -559,9 +559,13 @@ async function runNativeResultTaskImpl(options,lifetime) {
       try {
         verified = await verifyQuantitativeCandidate({ candidate: finalText, envelope, source, files, outbound, taskId,
           python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs,
-          signal: verificationAbort.signal, draftStage: 'initial', trustedResourceUrls: [...resourceUrls], partial: true });
+          signal: verificationAbort.signal, draftStage: 'initial', syntaxRepairBudget: options.syntaxRepairBudget,
+          repairSyntax: !audit.hostToolEffectsPossible && options.repairQuantitativeSyntax ? async info => {
+            audit.modelRepairCount++;
+            return options.repairQuantitativeSyntax({...info,onRequest:()=>{audit.modelAttemptCount++;}});
+          } : undefined, trustedResourceUrls: [...resourceUrls], partial: true });
       } catch (error) {
-        audit.numericStatus = 'failed'; audit.numericDrafts = error.numericDrafts || []; throw error;
+        audit.numericStatus = 'failed'; audit.numericDrafts = error.numericDrafts || []; Object.assign(audit,error.numericSyntaxAudit); throw error;
       }
       for(const file of verified.discardedFiles)try{rmSync(file.path);}catch{}
       finalText = verified.markdown; files = verified.files; quantitativeSeal = verified.quantitativeSeal;

@@ -1,3 +1,4 @@
+import { parseQuantitativeJson } from './json-syntax.js';
 import { safeNumericDrafts } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -45,19 +46,58 @@ export function assertQuantitativeSeal(authored) {
   }
 }
 
-export async function verifyQuantitativeCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial' }) {
-  if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
-  let parsed, format = 'json';
-  const fence = /^\s*```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(candidate);
-  const text = fence ? fence[1] : candidate;
-  try { parsed = JSON.parse(text); if (fence) format = 'fenced_json'; }
-  catch {
-    // A malformed structured candidate is never reinterpreted as trusted facts.
-    // Ordinary prose still passes the exact same unbound-text/URL filter.
-    format = /^\s*[\[{]/.test(text) || fence ? 'invalid_json' : 'markdown';
-    parsed = format === 'markdown' ? { schema_version: 1, markdown: text } : null;
+export async function verifyQuantitativeCandidate(options) {
+  const syntaxDiagnostics = {};
+  try { return await verifyCandidate({...options,syntaxDiagnostics}); }
+  catch(error) {
+    if(syntaxDiagnostics.drafts?.length && !error.numericSyntaxAudit) {
+      const code=({result_agent_numeric_verifier_failed:'verifier_failed',result_agent_timeout:'overall_timeout',
+        result_agent_cli_stopped:'cancelled',result_agent_parent_disconnected:'parent_disconnected'})[error.message] || 'output_rejected';
+      error.numericSyntaxAudit={numericStatus:'failed',numericSyntaxRepairs:1,
+        numericSyntaxRepairMs:Math.max(0,Date.now()-syntaxDiagnostics.started),
+        numericDrafts:safeNumericDrafts([...(error.numericDrafts||syntaxDiagnostics.drafts),
+          {stage:'finalize',format:'unavailable',status:'failed',reasons:[{kind:'candidate',code}]}])};
+    }
+    throw error;
   }
+}
+
+async function verifyCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial', repairSyntax, syntaxRepairBudget = { used: false }, syntaxDiagnostics }) {
+  if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
+  // Pin attachments before any asynchronous syntax repair. A corrected JSON
+  // response cannot re-bless a pathname replaced while the model was running.
   const attachmentSnapshots = files.map(file => artifactSnapshot(file.path));
+  let decoded = parseQuantitativeJson(candidate), prefix = [], syntaxAudit = {};
+  if (decoded.format === 'invalid_json' && repairSyntax && !syntaxRepairBudget.used) {
+    syntaxRepairBudget.used = true;
+    const started = Date.now(); syntaxDiagnostics.started=started;
+    prefix = [{ stage: draftStage, format: 'invalid_json', status: 'repair', reasons: [{kind:'candidate',code:'invalid_candidate'}] }];
+    syntaxDiagnostics.drafts=prefix;
+    try {
+      const repaired = await repairSyntax({ candidate: decoded.text, offset: decoded.offset, signal });
+      if(signal?.aborted) throw new Error('result_agent_cli_stopped');
+      if(Date.now() >= deadlineMs) throw new Error('result_agent_timeout');
+      const next = typeof repaired === 'string' ? parseQuantitativeJson(repaired) : null;
+      // A syntax-only attempt must return JSON, never silently reinterpret it
+      // as free Markdown. Structural/content checks remain the same afterwards.
+      if (next && ['json','fenced_json'].includes(next.format)) decoded = next;
+      draftStage = 'syntax';
+    } catch (error) {
+      const fatal = Date.now() >= deadlineMs || signal?.aborted
+        || !['result_agent_model_request_failed','result_agent_model_request_timeout'].includes(error.message);
+      const code = ({result_agent_model_request_failed:'model_request_failed',result_agent_model_request_timeout:'model_request_timeout',
+        result_agent_http_401:'authentication_failed',result_agent_http_403:'authentication_failed',
+        result_agent_cli_stopped:'cancelled',result_agent_timeout:'overall_timeout',result_agent_parent_disconnected:'parent_disconnected'})[error.message] || 'output_rejected';
+      prefix.push({stage:'syntax',format:'unavailable',status:'failed',reasons:[{kind:'model',code}]});
+      if (fatal) {
+        error.numericSyntaxAudit = { numericStatus:'failed', numericDrafts:safeNumericDrafts(prefix), numericSyntaxRepairs:1, numericSyntaxRepairMs:Math.max(0,Date.now()-started) };
+        throw error;
+      }
+      draftStage = 'fallback';
+    }
+    syntaxAudit = { numericSyntaxRepairs:1, numericSyntaxRepairMs:Math.max(0,Date.now()-started) };
+  }
+  const { parsed, format } = decoded;
   const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
   const localImages = files.map(file => encodeURIComponent(file.filename));
   const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: [...trustedResourceUrls, ...localImages] });
@@ -85,7 +125,8 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     });
     child.stdin.end(request);
   });
-  const numericDrafts = safeNumericDrafts([{ stage: draftStage, format, status: result.status, reasons: result.errors }]);
+  const numericDrafts = safeNumericDrafts([...prefix, { stage: draftStage, format, status: result.status, reasons: result.errors }]);
+  if(prefix.length) syntaxDiagnostics.drafts=numericDrafts;
   if (result.status === 'repair') {
     const error = new Error('result_agent_numeric_validation_failed');
     error.numericFeedback = result.errors; error.numericCandidate = candidate; error.numericDrafts = numericDrafts;
@@ -140,7 +181,7 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
     }
     return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
       audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
-        numericCharts: generated.length, numericUnverifiedFiles: accepted.length, numericOmittedImages: omittedImages.length, numericDrafts } };
+        numericCharts: generated.length, numericUnverifiedFiles: accepted.length, numericOmittedImages: omittedImages.length, ...syntaxAudit, numericDrafts } };
   } catch (error) {
     for (const file of generated) try { rmSync(file.path); } catch {}
     throw error;

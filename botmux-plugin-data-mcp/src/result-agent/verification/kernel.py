@@ -18,6 +18,7 @@ POLICY = 'quantitative-v1'
 MAX_NODES = 4096
 MAX_TEXT = 50000
 MAX_CELLS = 50000
+NUMERIC_NOTICE = '> 数字轻检查只核对数值来源或程序计算，不证明用法正确；指标、日期、范围和结论仍需人工判断。'
 
 class Invalid(ValueError):
     pass
@@ -436,7 +437,7 @@ def render_fact(value, formatting):
     elif value.text:
         rendered = ' ～ '.join(clean(plain(x)) for x in v) if isinstance(v, list) else clean(plain(v))
     elif isinstance(v, dict):
-        dims = '；'.join('、'.join(clean(k) + '=' + clean(plain(x)) for k, x in r.items()) for r in v['dimensions'])
+        dims = '；'.join('、'.join(clean(plain(x)) for x in r.values()) for r in v['dimensions'])
         rendered = display(v['value'], formatting) + ('（并列：' if len(v['dimensions']) > 1 else '（') + dims + '）'
     elif isinstance(v, list): rendered = ' ～ '.join(display(x, formatting) for x in v)
     else: rendered = display(v, formatting)
@@ -495,6 +496,7 @@ def render_table(table, columns=None, formatting=None, *, max_chars=MAX_TEXT, in
 # Explicit decimal/grouped/percent/currency formats only. This checks numeric
 # provenance, not the truth of a sentence, metric, date, currency or conclusion.
 from light_numbers import NumericSources, replace_unmatched
+SINGLE_REFERENCE = re.compile(r'(?<!\{)\{(fact|table|chart):([^{}\r\n]{1,256})\}(?!\})')
 TOKEN = re.compile(r'\{\{(fact|table|chart):([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}')
 
 
@@ -534,7 +536,14 @@ def narrative_segments(text, resource_urls, split_blocks=()):
             marker = text[i:i+2]
             if marker in ('**', '__') and not brackets and not parentheses:
                 if marker in emphasis: emphasis.remove(marker)
-                else: emphasis.add(marker)
+                else:
+                    # Strong emphasis cannot span a Markdown paragraph. An
+                    # unmatched delimiter falls back to ordinary segmentation,
+                    # instead of swallowing every later valid paragraph.
+                    end = text.find('\n\n', i+2)
+                    tail = text[i+2:end if end >= 0 else len(text)]
+                    tail = re.sub(r'(`+).*?\1', '', tail, flags=re.S)
+                    if re.search(r'(?<!\\)' + re.escape(marker), tail): emphasis.add(marker)
                 i += 2
                 continue
             if text[i:i+2] == '\n\n' and not emphasis:
@@ -565,6 +574,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     require(set(candidate) <= {'schema_version', 'markdown', 'facts', 'tables', 'charts'})
     text = candidate.get('markdown')
     require(isinstance(text, str) and bool(text.strip()) and len(text) <= MAX_TEXT)
+    text = SINGLE_REFERENCE.sub(lambda m: '{{' + m[1] + ':' + m[2] + '}}', text)
     engine = Engine(envelope)
     values, errors, tables, charts, scopes, fact_suffixes = {}, [], {}, [], {}, {}
     numeric_sources = NumericSources(engine.source.rows)
@@ -638,7 +648,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         segments = narrative_segments(text, resource_urls, invalid_blocks)
         kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)
                 and all((m[1], m[2]) in values for m in TOKEN.finditer(segment))]
-        text = ''.join(kept)
+        text = '\n\n'.join(segment.strip() for segment in kept)
     text, unmatched = replace_unmatched(text, numeric_sources, tuple(resource_urls))
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})
     used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
@@ -648,13 +658,15 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         groups = list(dict.fromkeys(scopes.get(key, ()) for key in keys if scopes.get(key)))
         entries = []
         for scope in groups:
-            detail = '；'.join(part.removeprefix(engine.source.scope).lstrip('，') for part in scope if part != engine.source.scope)
-            if detail and detail not in entries: entries.append(detail)
+            for part in scope:
+                part = re.sub(r'^(?:(?:左项|右项)：)+', '', part)
+                detail = part.removeprefix(engine.source.scope).lstrip('，')
+                if detail and detail not in entries: entries.append(detail)
         note = '\n\n> 计算范围：' + clean(engine.source.scope) if groups else ''
-        return note + ''.join('\n\n> ' + clean(entry) for entry in entries)
+        return note + ''.join('\n\n> ' + clean(entry) for entry in entries) + ('\n\n' + NUMERIC_NOTICE if keys or numeric_sources.checked else '')
     ordered_keys = list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text)))
     context_note = scope_notes(ordered_keys)
-    suffix = '\n\n部分数字或产物未能核验，已就地标注或省略；数值来源匹配不代表文字结论正确。' if errors else ''
+    suffix = '\n\n部分数字或产物未能核验，已就地标注或省略。' if errors else ''
     def fixed_text(segment):
         return TOKEN.sub(lambda m: values[(m[1],m[2])] if m[1]!='table' else '', segment)
     # Reserve notices and artifact markup first. If free narrative itself fills
@@ -707,6 +719,7 @@ def source_fallback(envelope, errors):
     engine = Engine(envelope)
     source = engine.source
     notice = '分析部分未能通过核验；以下由程序直接展示本次查询已返回的数据，不包含未通过的分析结论。'
+    notice += '\n\n' + NUMERIC_NOTICE
     if engine.incomplete:
         notice += '\n\n结果不完整或完整性未确认；已返回行不能代表全量。'
     if not source.rows:

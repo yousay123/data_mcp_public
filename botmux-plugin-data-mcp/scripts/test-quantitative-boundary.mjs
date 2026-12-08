@@ -34,6 +34,8 @@ try {
  assert(fenced.markdown.includes('0.30'));assert.equal(fenced.audit.numericDrafts[0].format,'fenced_json');
  const prose=await verifyQuantitativeCandidate({...args,candidate:'请核实口径。999.99。',partial:true});
  assert(prose.markdown.includes('请核实口径'));assert(!prose.markdown.includes('999'));assert.equal(prose.audit.numericDrafts[0].format,'markdown');
+ const bareReference=await verifyQuantitativeCandidate({...args,candidate:'{fact:missing}',partial:true});
+ assert.equal(bareReference.audit.numericDrafts[0].format,'markdown');assert(!bareReference.markdown.includes('{fact:'));assertQuantitativeSeal(bareReference);
  const malformed=await verifyQuantitativeCandidate({...args,candidate:'{"markdown":',partial:true});
  assert.equal(malformed.audit.numericDrafts[0].format,'invalid_json');assertQuantitativeSeal(malformed);
  const controller=new AbortController();controller.abort();
