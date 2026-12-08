@@ -290,6 +290,7 @@ def search_metadata_snapshot(
         "status": "success",
         "snapshot": _snapshot_summary(current, manifest),
         "matched_rows": len(matches),
+        **_candidate_selection(matches),
         "results": results,
     }
 
@@ -835,6 +836,32 @@ def _table_family(row: dict[str, Any]) -> tuple[str, ...]:
         "suffixed" if _FAMILY_SUFFIX.search(table) else "unsuffixed",
         _FAMILY_SUFFIX.sub("", table),
     )
+
+
+def _candidate_selection(matches: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> dict[str, Any]:
+    # Count physical candidates before page limits, field caps or sibling grouping.
+    # A higher text/layer rank cannot establish that a different table is irrelevant
+    # to the user's business question, so include every match at the best priority.
+    best_priority = matches[0][0][0]
+    tables = {
+        tuple(str(row.get(key) or "") for key in (
+            "source_type", "backend_name", "database_name", "table_name"
+        ))
+        for key, row in matches if key[0] == best_priority
+    }
+    return {
+        "candidate_priority": str(matches[0][1].get("priority") or "").strip(),
+        "candidate_table_count": len(tables),
+        "requires_confirmation": len(tables) > 1,
+        "selection_status": "candidates_only",
+        "selection_guidance": (
+            "排序和 priority 仅用于发现候选，不证明业务口径正确或用户已确认。"
+            "同级多候选时，先核对指标、业务日期、粒度、单位与覆盖范围，"
+            "展示无法排除的差异并让用户确认，再生成和执行 SQL。"
+            "候选数量在 limit 和兄弟表分组之前计算；需要时缩小关键词或展开候选。"
+            "单一候选也不等于已确认；已有明确确认的计划可沿用。"
+        ),
+    }
 
 
 def _diversify_matches(

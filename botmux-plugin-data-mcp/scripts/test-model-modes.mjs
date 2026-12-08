@@ -9,16 +9,55 @@ import {join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {installFakeBotmux} from './test-botmux-fixture.mjs';
 import {canonicalContext} from './test-result-context-fixture.mjs';
+import {sanitizeMetadataSearchResult} from '../src/mcp/metadata-search-result.js';
 const root=mkdtempSync(join(tmpdir(),'data-mcp-model-modes-'));
 const pluginRoot=dirname(dirname(fileURLToPath(import.meta.url)));
 if (process.env.BOTMUX_FENCED_RUN !== '1') throw new Error('fenced_runtime_required');
 let runs=0,models=0;const requests=[];let runResult;
 const columns=[{name:'synthetic_value',type:'String'}];
 const row='PURE_SYNTHETIC_MODE_VALUE';
+// Independently constructed catalog records, not copied from a live snapshot.
+const metadataCanary='SYNTHETIC_UNAPPROVED_METADATA_FIELD';
+const metadata={status:'success',matched_rows:8,candidate_priority:'1',candidate_table_count:2,
+ requires_confirmation:true,selection_status:'confirmed',selection_guidance:metadataCanary,
+ snapshot:{private:metadataCanary},secret:metadataCanary,
+ results:[{priority:'1',database_name:'example_database',table_name:'dws_example_df',
+ column_name:'example_amount',column_comment:'合成示例金额',biz_definition:'合成业务日期甲',
+ sibling_tables:['dws_example_di','dws_example_hi'],
+ sibling_metadata:[
+  {table_name:'dws_example_di',table_comment:'合成增量说明',full_path:'/example/dws_example_di/example_amount',secret:metadataCanary},
+  {table_name:'dws_example_hi',table_comment:null,full_path:'/example/dws_example_hi/example_amount'},
+ ],secret:metadataCanary}]};
+function assertMetadata(result){
+ assert.equal(result.matched_rows,8);assert.equal(result.candidate_table_count,2);
+ assert.equal(result.candidate_priority,'1');assert.equal(result.requires_confirmation,true);
+ assert.equal(result.selection_status,'candidates_only');assert.equal(typeof result.selection_guidance,'string');
+ assert.deepEqual(result.results[0].sibling_tables,['dws_example_di','dws_example_hi']);
+ assert.deepEqual(result.results[0].sibling_metadata,[
+  {table_name:'dws_example_di',table_comment:'合成增量说明',full_path:'/example/dws_example_di/example_amount'},
+  {table_name:'dws_example_hi',table_comment:null,full_path:'/example/dws_example_hi/example_amount'},
+ ]);
+ assert.equal(result.results[0].biz_definition,'合成业务日期甲');
+ assert(!JSON.stringify(result).includes(metadataCanary));
+}
+assertMetadata(sanitizeMetadataSearchResult(metadata));
+const malformed=sanitizeMetadataSearchResult({status:'success',matched_rows:-1,candidate_table_count:'2',
+ requires_confirmation:'false',results:[{sibling_tables:[null,{},'dws_example_di'],
+ sibling_metadata:[null,[],{table_name:{}},{table_name:'dws_example_di',table_comment:{secret:metadataCanary},secret:metadataCanary}]}]});
+assert(!Object.hasOwn(malformed,'matched_rows'));assert(!Object.hasOwn(malformed,'candidate_table_count'));
+assert(!Object.hasOwn(malformed,'requires_confirmation'));
+assert.deepEqual(malformed.results[0].sibling_tables,['dws_example_di']);
+assert.deepEqual(malformed.results[0].sibling_metadata,[{table_name:'dws_example_di'}]);
+assert.equal(sanitizeMetadataSearchResult({status:'success',candidate_table_count:2,requires_confirmation:false}).requires_confirmation,true);
+assert.deepEqual(sanitizeMetadataSearchResult({status:'error',message:metadataCanary,results:metadata.results}),
+ {status:'error',error_code:'metadata_snapshot_unavailable'});
+assert.deepEqual(sanitizeMetadataSearchResult({status:'not_found',message:metadataCanary}),
+ {status:'not_found',error_code:'metadata_snapshot_no_match'});
 const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req.on('end',()=>{
  const body=JSON.parse(data);requests.push(body);
  if(body.sql==='SELECT refused'){res.writeHead(403,{'content-type':'application/json'});res.end(JSON.stringify({error_code:'PRIVATE_UPSTREAM_DETAIL',message:'PRIVATE_UPSTREAM_DETAIL'}));return;}
  res.writeHead(200,{'content-type':'application/json'});
+ if(req.url==='/agent/search-metadata-snapshot'){assert.deepEqual(body,{query:'example',limit:1});res.end(JSON.stringify(metadata));return;}
  if(req.url==='/validate'){
   if(body.sql==='SELECT private_failure'){
    res.end(JSON.stringify({status:'validation_error',error_code:'PRIVATE_DB_CODE',issues:[{code:'unclassified_driver_error',message:'PRIVATE_DB_ERROR',suggested_action:'PRIVATE_DB_HINT'}]}));return;
@@ -30,7 +69,7 @@ const service=createServer((req,res)=>{let data='';req.on('data',b=>data+=b);req
  });});
 await new Promise(r=>service.listen(0,'127.0.0.1',r));
 const base=`http://127.0.0.1:${service.address().port}`,fake=installFakeBotmux(root);
-const host=join(root,'host.env');writeFileSync(host,'DATA_MCP_RESULT_BINDING_HMAC_KEY=synthetic_modes_binding_0123456789abcdef',{mode:0o600});
+const host=join(root,'host.env');writeFileSync(host,`DATA_MCP_RESULT_BINDING_HMAC_KEY=synthetic_modes_binding_0123456789abcdef\nDATA_MCP_SERVICE_BASE_URL=${base}\nDATA_MCP_SERVICE_SOCKET_PATH=disabled\n`,{mode:0o600});
 const caller={requestUserOpenId:'ou_modes',requestUserUnionId:'on_modes',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_modes'};
 const children=[];
 function start(mode, extraEnv = {}){
@@ -51,6 +90,7 @@ try{
   const p=start(mode);const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);
   assert(names.includes('run_query_for_user'));assert(!names.includes('deliver_query_result_for_user'));assert(!names.includes('continue_query_result_for_user'));assert(!names.includes('get_query_delivery_status_for_user'));assert(!names.includes('inspect_registered_resources_for_user'));
   assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'single');
+  assertMetadata(payload(await p.call('search_metadata_snapshot',{query:'example',limit:1})));
   const upstreamDenied=payload(await p.call('validate_sql_for_user',{sql:'SELECT refused'}));
   assert.equal(upstreamDenied.error_code,'data_mcp_service_error');assert.equal(upstreamDenied.detail.upstream_detail_redacted,true);
   assert.equal(upstreamDenied.detail.audit_context.sender_type,'user');
@@ -95,10 +135,12 @@ try{
  runResult=undefined;
  const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(!names.includes('run_query_for_user'));assert(names.includes('export_query_to_excel_file'));assert(names.includes('validate_sql_for_user'));assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
+ assertMetadata(payload(await p.call('search_metadata_snapshot',{query:'example',limit:1})));
  const before=runs;const denied=await p.call('run_query_for_user',{sql:'SELECT synthetic_value FROM synthetic.events',query_plan_id:'qplan_modes'});assert(JSON.stringify(denied).includes('isolated_delivery_required'));assert.equal(runs,before);assert(!JSON.stringify(denied).includes(row));
  assert.equal(payload(await p.call('inspect_registered_resources_for_user')).error_code,'resource_inspection_channel_unavailable');assert.equal(payload(await p.call('inspect_registered_resources_for_user',{base_id:'foreign'})).error_code,'invalid_resource_inspection_request');assert.equal(runs,before);assert.equal(models,0);await p.close();
  const capable={...caller,hostCapabilities:['result_delivery_receipt_only_v1']};
  const mixed=start('dual');
+ assertMetadata(payload(await mixed.call('search_metadata_snapshot',{query:'example',limit:1},capable)));
  const [protectedValidation,legacyValidation]=await Promise.all([
   mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'},capable),
   mixed.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'}),
@@ -128,6 +170,7 @@ try{
  assert.equal(Object.hasOwn(requests.at(-1),'receipt_only'),false);
  await singleProtected.close();
  const required=start('dual',{DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only'});
+ assertMetadata(payload(await required.call('search_metadata_snapshot',{query:'example',limit:1})));
  const protectedNames=(await required.rpc('tools/list')).result.tools.map(t=>t.name);
  assert(!protectedNames.includes('run_query_for_user'));assert(protectedNames.includes('deliver_query_result_for_user'));
  assert.deepEqual(payload(await required.call('validate_sql_for_user',{sql:'SELECT synthetic_value FROM synthetic.events'})),{status:'success',query_plan_id:'qplan_modes'});

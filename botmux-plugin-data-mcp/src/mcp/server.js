@@ -11,6 +11,7 @@ import {followupProcessingFailure} from './followup-processing-failure.js';
 import {inspectRegisteredResources} from './registered-resource-inspection.js';
 import { safeNativeTiming } from '../result-agent/native-timing.js';
 import { requestServiceJson } from './service-transport.js';
+import { sanitizeMetadataSearchResult } from './metadata-search-result.js';
 import { analysisOutcomeFor } from './analysis-outcome.js';
 import { RESULT_PREPARATION_BUDGET_MS, RESULT_TOOL_TIMEOUT_MS } from '../result-agent/execution-budget.js';
 import { safePlanningAudit, safeCompressionOutcome } from './planning-audit.js';
@@ -555,28 +556,6 @@ function sanitizeValidationResult(body) {
   if (typeof body.query_plan_id === 'string') result.query_plan_id = body.query_plan_id;
   if (typeof body.execution_mode === 'string') result.execution_mode = body.execution_mode;
   return result;
-}
-
-const SAFE_METADATA_FIELDS = new Set([
-  'priority', 'full_path', 'backend_name', 'type_classify', 'source_type',
-  'biz_domain', 'database_name', 'table_name', 'table_comment', 'column_name',
-  'column_comment', 'biz_definition', 'sensitive_level', 'ds',
-]);
-
-function sanitizeMetadataSearchResult(body) {
-  if (!body || body.status !== 'success') {
-    return {
-      status: body?.status === 'not_found' ? 'not_found' : 'error',
-      error_code: body?.status === 'not_found' ? 'metadata_snapshot_no_match' : 'metadata_snapshot_unavailable',
-    };
-  }
-  const results = Array.isArray(body.results)
-    ? body.results.map(row => Object.fromEntries(
-      Object.entries(row && typeof row === 'object' ? row : {})
-        .filter(([key, value]) => SAFE_METADATA_FIELDS.has(key) && ['string', 'number', 'boolean'].includes(typeof value)),
-    ))
-    : [];
-  return { status: 'success', results };
 }
 
 function redactHttpErrorDetail(kind, caller) {
@@ -1895,7 +1874,7 @@ async function handleToolCall(request) {
       nextSteps: [
         'resolve trusted caller to enterprise email / data account on Data MCP service side',
         'look up metadata dictionary for candidate tables and metric definitions on Data MCP service side',
-        'ask user to confirm ambiguous scope/date/region',
+        'reconcile candidate tables, metric definition, business date, grain, units and coverage with the confirmed user plan; ask the user to resolve remaining ambiguity before SQL; a request to explain another table is not approval to switch tables or rerun',
         'generate read-only SQL only after scope is clear',
         modelMode === 'dual'
           ? 'call validate_sql_for_user, then deliver_query_result_for_user when validation succeeds; use continue_query_result_for_user for the bound result; do not resend delivered contents'
@@ -2031,6 +2010,7 @@ async function handleToolCall(request) {
 function toolSchemas() {
   const datasourceIds = enabledDatasourceIds();
   const defaultDatasource = defaultDatasourceId(datasourceIds);
+  const confirmedScope = 'Resolve the user\'s source, metric definition, business date/timezone, grain, status, units and coverage before this call. If candidates still have materially different meanings, stop and ask the user to resolve them; search ranking, priority and successful SQL validation do not confirm business correctness. Reuse an already confirmed plan. Asking why another table was not used requests an explanation, not permission to switch source/date meaning and rerun. ';
   const tools = [
     {
       name: 'data_mcp_identity_probe',
@@ -2054,7 +2034,7 @@ function toolSchemas() {
     },
     {
       name: 'validate_sql_for_user',
-      description: 'Validate explicit read-only SQL through the Data MCP service using Botmux trusted caller identity.',
+      description: confirmedScope + 'Validate explicit read-only SQL through the Data MCP service using Botmux trusted caller identity.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2069,7 +2049,7 @@ function toolSchemas() {
     },
     {
       name: 'run_query_for_user',
-      description: 'Run explicit read-only SQL through the Data MCP service using Botmux trusted caller identity.',
+      description: confirmedScope + 'Run explicit read-only SQL through the Data MCP service using Botmux trusted caller identity.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2083,7 +2063,7 @@ function toolSchemas() {
     },
     {
       name: 'export_query_to_excel_file',
-      description: 'Export approved SQL to Excel without returning data rows. Validate first and pass exact SQL and query_plan_id. In single mode, returns only status/path/filename/row_count/bytes for an agent-readable local file; send it to this conversation with botmux send --files <path>, report exact statistics, and do not claim sent before send succeeds. Trusted schedule_creator exports use the task creator identity and current task conversation. In dual mode, use existing trusted host delivery; its receipt has no statistics: say 行数见文件卡片. Files above 8MiB fail; narrow or split and validate each batch. Never automatically repeat unknown execution or send.',
+      description: confirmedScope + 'Export approved SQL to Excel without returning data rows. Validate first and pass exact SQL and query_plan_id. In single mode, returns only status/path/filename/row_count/bytes for an agent-readable local file; send it to this conversation with botmux send --files <path>, report exact statistics, and do not claim sent before send succeeds. Trusted schedule_creator exports use the task creator identity and current task conversation. In dual mode, use existing trusted host delivery; its receipt has no statistics: say 行数见文件卡片. Files above 8MiB fail; narrow or split and validate each batch. Never automatically repeat unknown execution or send.',
       inputSchema: { type: 'object', properties: {
         sql: { type: 'string' }, datasource: { type: 'string', enum: datasourceIds, default: defaultDatasource },
         query_plan_id: { type: 'string' }, filename: { type: 'string', maxLength: 180 },
@@ -2092,7 +2072,7 @@ function toolSchemas() {
     },
     {
       name: 'deliver_query_result_for_user',
-      description: 'Execute one approved query once, pass rows/schema/context to the internal result Agent, and deliver the Agent-authored response and requested artifacts directly to the original trusted Feishu conversation. When the existing protected plugin capability and private tool authorization are configured, the internal Agent also uses the same ordinary lark-cli under the host-bound resource identity (bot or user as configured) for explicitly requested Lark resources. Resource identity is separate from the trusted human query identity and cannot be selected by model arguments. Missing bot application permissions do not authorize a personal OAuth fallback. Preserve these resource requirements in question; requested_outputs describes artifact categories, not a list of allowed business capabilities.',
+      description: confirmedScope + 'Execute one approved query once, pass rows/schema/context to the internal result Agent, and deliver the Agent-authored response and requested artifacts directly to the original trusted Feishu conversation. When the existing protected plugin capability and private tool authorization are configured, the internal Agent also uses the same ordinary lark-cli under the host-bound resource identity (bot or user as configured) for explicitly requested Lark resources. Resource identity is separate from the trusted human query identity and cannot be selected by model arguments. Missing bot application permissions do not authorize a personal OAuth fallback. Preserve these resource requirements in question; requested_outputs describes artifact categories, not a list of allowed business capabilities.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -2166,7 +2146,7 @@ function toolSchemas() {
     },
     {
       name: 'search_metadata_snapshot',
-      description: 'TChouse-C/ClickHouse discovery only: search the verified signed local metadata snapshot for candidate tables, fields, partitions, and metric definitions. Never call this tool for an explicit DLC request with a fully qualified table; use validate_sql_for_user with datasource=dlc so the service performs live DLC metadata and permission checks. Never falls back to online metadata.',
+      description: 'TChouse-C/ClickHouse discovery only: search the verified signed local metadata snapshot for candidate tables, fields, partitions, and metric definitions. Results are candidates, not a confirmed business source. requires_confirmation=true means multiple physical tables match at the best priority, counted before limit and sibling grouping: reconcile metric, business date, grain, units and coverage, and ask the user to resolve remaining ambiguity before SQL. Ranking first or returning a single candidate never proves business correctness or user approval; reuse an already confirmed plan without redundant confirmation. Never call this tool for an explicit DLC request with a fully qualified table; use validate_sql_for_user with datasource=dlc so the service performs live DLC metadata and permission checks. Never falls back to online metadata.',
       inputSchema: {
         type: 'object',
         properties: {
