@@ -218,7 +218,9 @@ def search_metadata_snapshot(
 ) -> dict[str, Any]:
     if not isinstance(query, str):
         raise SnapshotError("metadata_snapshot_query_required", "元数据检索 query 必须是字符串")
-    terms = [part.casefold() for part in re.split(r"\s+", query.strip()) if part]
+    terms = [part.casefold().replace("`", "").strip('"')
+             for part in re.split(r"\s+", query.strip()) if part]
+    terms = [term for term in terms if term]
     if not terms:
         raise SnapshotError("metadata_snapshot_query_required", "元数据检索 query 不能为空")
 
@@ -248,17 +250,33 @@ def search_metadata_snapshot(
     )
     wanted_priority = priority.strip() if isinstance(priority, str) and priority.strip() else None
     max_results = limit
-    matches: list[tuple[int, tuple[int, int, str], dict[str, Any]]] = []
+    term_parts = [(term, _metric_query_parts(term)) for term in terms]
+    matches: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for row in _read_catalog(current / CATALOG_NAME):
         row_priority = str(row.get("priority") or "").strip()
         if wanted_priority is not None and row_priority != wanted_priority:
             continue
-        haystack = " ".join(str(row.get(field) or "") for field in WHITELIST_FIELDS).casefold()
-        score = sum(1 for term in terms if term in haystack)
+        column_text = " ".join(
+            str(row.get(field) or "") for field in ("column_name", "column_comment")
+        ).casefold()
+        row_texts = [str(row.get(field) or "").casefold() for field in WHITELIST_FIELDS]
+        row_texts += [column_text,
+                      f"{row.get('database_name') or ''}.{row.get('table_name') or ''}".casefold()]
+        score = sum(
+            any(_term_matches(term, parts, text) for text in row_texts)
+            for term, parts in term_parts
+        )
         if score:
-            matches.append((score, _priority_key(row_priority), row))
-    matches.sort(key=lambda item: (item[1], -item[0], _stable_row_key(item[2])))
-    results = [row for _, _, row in matches[:max_results]]
+            column_score = sum(
+                len(term) for term, parts in term_parts if _term_matches(term, parts, column_text)
+            )
+            matches.append((
+                (_priority_key(row_priority), -score, -column_score, _layer_rank(row),
+                 _stable_row_key(row)),
+                row,
+            ))
+    matches.sort(key=lambda item: item[0])
+    results = _diversify_matches([row for _, row in matches], max_results, set(terms))
     if not results:
         return {
             "status": "not_found",
@@ -271,6 +289,7 @@ def search_metadata_snapshot(
     return {
         "status": "success",
         "snapshot": _snapshot_summary(current, manifest),
+        "matched_rows": len(matches),
         "results": results,
     }
 
@@ -766,6 +785,103 @@ def _priority_key(priority: str) -> tuple[int, int, str]:
         return (2, int(priority), "")
     except ValueError:
         return (2, 2**31 - 1, priority)
+
+
+_METRIC_LAYERS = {"dws": 0, "ads": 1, "dwd": 1, "dim": 1, "s": 2}
+_ATTRIBUTE_LAYERS = {"dim": 0, "dwd": 1, "dws": 2, "ads": 2, "s": 3}
+_METRIC_TEXT = re.compile(
+    r"金额|笔数|数量|单量|总额|收入|成本|手续费|余额|损益|利润|费用|占比|比例|环比|同比|"
+    r"(?:商户|用户|客户|订单|工单|人)数|"
+    r"(?:^|[^a-z0-9])(?:amount|amt|cnt|count|num|sum|income|cost|fee|charge|balance|"
+    r"pnl|pct|ratio|volume|total)(?=$|[^a-z0-9])",
+    re.IGNORECASE,
+)
+_ATTRIBUTE_NAME = re.compile(
+    r"(?:^|_)(?:id|code|name|status|state|type|time|date|currency|unit)$", re.IGNORECASE
+)
+_ATTRIBUTE_COMMENT = re.compile(r"(?:名称|编号|编码|状态|类型|时间|日期|币种|单位)$")
+_METRIC_QUERY = re.compile(r"^([\u3400-\u9fff]{2,}?)(金额|笔数|数量|单量|收入|余额|手续费)$")
+_FAMILY_SUFFIX = re.compile(r"_(?:df|di|hi)$", re.IGNORECASE)
+_FAMILY_RESULT_LIMIT = 3
+
+
+def _metric_query_parts(term: str) -> tuple[str, ...]:
+    match = _METRIC_QUERY.fullmatch(term)
+    return match.groups() if match else ()
+
+
+def _term_matches(term: str, parts: tuple[str, ...], text: str) -> bool:
+    # A metric qualifier may occur between the subject and metric noun. Both
+    # components must still be present; a generic metric noun alone is insufficient.
+    return term in text or bool(parts and all(part in text for part in parts))
+
+
+def _layer_rank(row: dict[str, Any]) -> int:
+    column = str(row.get("column_name") or "")
+    comment = str(row.get("column_comment") or "").strip()
+    attribute = _ATTRIBUTE_NAME.search(column) or _ATTRIBUTE_COMMENT.search(comment)
+    metric = not attribute and _METRIC_TEXT.search(f"{column} {comment}")
+    ranks = _METRIC_LAYERS if metric else _ATTRIBUTE_LAYERS
+    layer = str(row.get("table_name") or "").casefold().split("_", 1)[0]
+    return ranks.get(layer, 4)
+
+
+def _table_family(row: dict[str, Any]) -> tuple[str, ...]:
+    # A database/table name is only unique within its source and backend.
+    table = str(row.get("table_name") or "")
+    return tuple(str(row.get(key) or "") for key in (
+        "source_type", "backend_name", "database_name"
+    )) + (
+        "suffixed" if _FAMILY_SUFFIX.search(table) else "unsuffixed",
+        _FAMILY_SUFFIX.sub("", table),
+    )
+
+
+def _diversify_matches(
+    rows: list[dict[str, Any]], limit: int, terms: set[str]
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    rows_by_family: dict[tuple[str, ...], int] = {}
+    equivalent: dict[tuple[Any, ...], dict[str, Any]] = {}
+    named = {term.replace("`", "").strip('"') for term in terms}
+    for row in rows:
+        family = _table_family(row)
+        table = str(row.get("table_name") or "")
+        # Fold only equivalent field metadata. Preserve per-table descriptions
+        # and paths alongside siblings so display grouping cannot erase grain.
+        signature = (family, tuple(
+            str(row.get(field) or "") for field in WHITELIST_FIELDS
+            if field not in {"table_name", "full_path", "table_comment"}
+        ))
+        kept = equivalent.get(signature)
+        if kept is not None:
+            descriptor = {key: row.get(key) for key in (
+                "table_name", "table_comment", "full_path"
+            )}
+            if any(descriptor[key] != kept.get(key) for key in descriptor):
+                metadata = kept.setdefault("sibling_metadata", [])
+                if descriptor not in metadata:
+                    metadata.append(descriptor)
+            if table != kept["table_name"]:
+                siblings = kept.setdefault("sibling_tables", [])
+                if table not in siblings:
+                    siblings.append(table)
+            continue
+        if len(results) >= limit:
+            continue
+        database = str(row.get("database_name") or "")
+        table_named = bool(named.intersection({
+            table.casefold(), family[-1].casefold(),
+            f"{database}.{table}".casefold(), f"{database}.{family[-1]}".casefold(),
+        }))
+        count = rows_by_family.get(family, 0)
+        if not table_named and count >= _FAMILY_RESULT_LIMIT:
+            continue
+        rows_by_family[family] = count + 1
+        item = dict(row)
+        equivalent[signature] = item
+        results.append(item)
+    return results
 
 
 def _stable_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
