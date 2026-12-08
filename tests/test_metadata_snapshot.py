@@ -528,3 +528,170 @@ def test_refresh_manifest_hashes_task_and_app_identity(tmp_path, monkeypatch) ->
     assert "cli_test" not in serialized
     assert manifest["task_id_hash"] == hashlib.sha256(b"task_test").hexdigest()
     assert manifest["lark_app_id_hash"] == hashlib.sha256(b"cli_test").hexdigest()
+
+
+# All fixtures below are constructed independently: names use example_* and
+# layers/suffixes enumerate the search contract; no production snapshot is used.
+def _search_example(tmp_path, monkeypatch, rows, query="example", **kwargs):
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+    return search_metadata_snapshot(settings, query=query, **kwargs)
+
+
+def _example_row(table="dws_example_df", column="example_amount", **extra):
+    row = _row(table=table, column=column)
+    row.update(
+        backend_name="example_backend", biz_domain="example_domain",
+        database_name="example_database", table_comment="合成示例目录",
+        column_comment="合成示例金额", biz_definition="独立构造的合成定义",
+        full_path=f"/example/{table}/{column}",
+    )
+    row.update(extra)
+    return row
+
+
+def test_example_metric_layer_order(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"{layer}_example_df")
+            for layer in ("custom", "s", "dim", "dwd", "ads", "dws")]
+    found = _search_example(tmp_path, monkeypatch, rows)
+    assert [r["table_name"] for r in found["results"]] == [
+        "dws_example_df", "ads_example_df", "dim_example_df", "dwd_example_df",
+        "s_example_df", "custom_example_df",
+    ]
+    assert found["matched_rows"] == len(rows)
+
+
+@pytest.mark.parametrize("column,comment", [
+    ("example_name", "合成示例名称"), ("country_code", "合成国家编码"),
+    ("account_id", "合成账户编号"), ("fee_type", "合成费用类型"),
+    ("amount_currency", "合成金额币种"), ("example_time", "合成示例时间"),
+    ("example_status", "合成示例状态"),
+])
+def test_example_attribute_layers(tmp_path, monkeypatch, column, comment):
+    rows = [_example_row(table=f"{layer}_example_df", column=column, column_comment=comment)
+            for layer in ("s", "ads", "dws", "dwd", "dim")]
+    found = _search_example(tmp_path, monkeypatch, rows, query=column)
+    assert [r["table_name"] for r in found["results"]] == [
+        "dim_example_df", "dwd_example_df", "ads_example_df", "dws_example_df", "s_example_df",
+    ]
+
+
+def test_example_priority_and_match_coverage_precede_layer(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", column="example_amount", priority="2"),
+        _example_row(table="dwd_example_df", column="example_amount_usd", priority="2"),
+        _example_row(table="s_example_df", column="unrelated", table_comment="example_amount"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="example_amount usd")
+    assert [r["table_name"] for r in found["results"]] == [
+        "s_example_df", "dwd_example_df", "dws_example_df",
+    ]
+
+
+def test_example_field_hit_precedes_table_context(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", column="other_amount", table_comment="合成示例金额"),
+        _example_row(table="ads_example_df", column="example_amount"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="example_amount")
+    assert [r["table_name"] for r in found["results"]] == ["ads_example_df"]
+    rows[0]["table_comment"] = "example_amount"
+    found = _search_example(tmp_path, monkeypatch, rows, query="example_amount")
+    assert [r["table_name"] for r in found["results"]] == ["ads_example_df", "dws_example_df"]
+
+
+def test_example_match_coverage_precedes_long_field_hit(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", column="example_amount"),
+        _example_row(table="dwd_example_df", column="usd", table_comment="ok"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="example_amount usd ok")
+    assert [r["table_name"] for r in found["results"]] == ["dwd_example_df", "dws_example_df"]
+
+
+def test_example_wide_table_does_not_fill_page(tmp_path, monkeypatch):
+    rows = [_example_row(column=f"example_amount_{index}") for index in range(8)]
+    rows.append(_example_row(table="ads_example_df"))
+    found = _search_example(tmp_path, monkeypatch, rows, limit=4)
+    assert [r["table_name"] for r in found["results"]] == [
+        "dws_example_df", "dws_example_df", "dws_example_df", "ads_example_df",
+    ]
+    assert found["matched_rows"] == len(rows)
+
+
+@pytest.mark.parametrize("query", [
+    "dws_example_df", "dws_example", "example_database.dws_example_df",
+    "`example_database`.`dws_example_df`",
+])
+def test_example_named_table_keeps_all_fields(tmp_path, monkeypatch, query):
+    rows = [_example_row(column=f"example_amount_{index}") for index in range(7)]
+    found = _search_example(tmp_path, monkeypatch, rows, query=query, limit=6)
+    assert len(found["results"]) == 6
+    assert len({r["column_name"] for r in found["results"]}) == 6
+
+
+def test_example_equivalent_siblings_share_one_candidate(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}") for suffix in ("hi", "di", "df")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert len(found["results"]) == 1
+    assert found["results"][0]["table_name"] == "dws_example_df"
+    assert found["results"][0]["sibling_tables"] == ["dws_example_di", "dws_example_hi"]
+    assert found["matched_rows"] == len(rows)
+
+
+@pytest.mark.parametrize("key,values", [
+    ("source_type", ("ck", "doris")),
+    ("backend_name", ("example_source_a", "example_source_b")),
+    ("database_name", ("example_db_a", "example_db_b")),
+])
+def test_example_sources_never_collapse(tmp_path, monkeypatch, key, values):
+    rows = [_example_row(**{key: value}) for value in values]
+    found = _search_example(tmp_path, monkeypatch, rows)
+    assert {r[key] for r in found["results"]} == set(values)
+
+
+@pytest.mark.parametrize("key", ["source_type", "backend_name", "database_name"])
+def test_example_field_quotas_are_independent_per_source(tmp_path, monkeypatch, key):
+    rows = [_example_row(column=f"{source}_example_amount_{index}", **{key: source})
+            for source in ("example_a", "example_b") for index in range(4)]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=10)
+    assert len(found["results"]) == 6
+    for source in ("example_a", "example_b"):
+        assert sum(row[key] == source for row in found["results"]) == 3
+
+
+@pytest.mark.parametrize("key", ["biz_definition", "table_comment", "column_comment", "priority"])
+def test_example_conflicting_sibling_metadata_is_preserved(tmp_path, monkeypatch, key):
+    rows = [_example_row(table=f"dws_example_{suffix}", **{key: str(index)})
+            for index, suffix in enumerate(("df", "di"), start=1)]
+    found = _search_example(tmp_path, monkeypatch, rows)
+    assert {r[key] for r in found["results"]} == {"1", "2"}
+    assert all("sibling_tables" not in r for r in found["results"])
+
+
+def test_example_unsuffixed_table_is_not_a_snapshot_sibling(tmp_path, monkeypatch):
+    rows = [_example_row(table=table) for table in ("dws_example", "dws_example_df")]
+    found = _search_example(tmp_path, monkeypatch, rows)
+    assert len(found["results"]) == 2
+
+
+def test_example_qualified_metric_recall_requires_both_parts(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", column="example_amount", column_comment="示例成功金额"),
+        _example_row(table="ads_example_df", column="other_amount", column_comment="其它金额",
+                     table_comment="合成目录"),
+        _example_row(table="dwd_example_df", column="example_code", column_comment="示例编码"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="示例金额")
+    assert [r["table_name"] for r in found["results"]] == ["dws_example_df"]
+
+
+def test_example_priority_filter_and_limit_apply_after_diversification(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}") for suffix in ("df", "di", "hi")]
+    rows += [_example_row(table="dwd_example_df", priority="2"),
+             _example_row(table="ads_example_df")]
+    found = _search_example(tmp_path, monkeypatch, rows, priority="1", limit=2)
+    assert len(found["results"]) == 2
+    assert {r["priority"] for r in found["results"]} == {"1"}
+    assert found["matched_rows"] == 4
