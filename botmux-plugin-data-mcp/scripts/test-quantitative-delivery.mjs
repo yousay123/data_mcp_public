@@ -14,7 +14,7 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
-let mode='good', calls=0, queryCalls=0;
+let mode='good', calls=0, queryCalls=0, syntaxCalls=0;
 const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,
  columns:[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}],
  rows:[{date:'2001-01-01',amount:'2.10',private:sentinel},{date:'2001-01-02',amount:'3.20',private:sentinel}],
@@ -24,6 +24,12 @@ const server=createServer(async(req,res)=>{
  res.setHeader('content-type','application/json');
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
+ if(req.url==='/v1/chat/completions'){
+  syntaxCalls++;const repair=JSON.parse(body);assert.equal(repair.tools,undefined);
+  const info=JSON.parse(repair.messages.at(-1).content);assert(info.offset===null || Number.isSafeInteger(info.offset));
+  const corrected=mode==='syntax_ok'?info.candidate.slice(0,-1):info.candidate;
+  res.end(JSON.stringify({choices:[{message:{content:corrected},finish_reason:'stop'}]}));return;
+ }
  calls++;
  const request=JSON.parse(body);
  assert(request.prompt.includes('Write the final quantitative candidate JSON'));
@@ -32,11 +38,12 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(mode==='repair'&&calls===1||mode==='partial')candidate.markdown='安全的摘要。错误数字999。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
- if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='999。';}
+ if(mode==='single_ref')candidate.markdown=candidate.markdown.replaceAll('{{','{').replaceAll('}}','}');
+ if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999.99。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
+ if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='{{fact:missing}}';}
  if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
- const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999。':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
- res.end(JSON.stringify({markdown:'Prepared reply file.',replyFile:draft}));
+ const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999.99。':mode==='syntax_ok'?JSON.stringify(candidate)+'}':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -59,27 +66,31 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','repair','partial','qualitative','fail','markdown','broken','fenced','empty']){
-  calls=0;const before=queryCalls;const result=await run();
+ for(mode of ['good','syntax_ok','single_ref','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
+  calls=0;syntaxCalls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;
   assert(delivery,'failure or result must be handed to the existing user-visible host path');
-  if(mode==='fail'){
+  if(mode==='cli_crash'){
+   assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
+  }else if(mode==='fail'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));assert(delivery.markdown.includes('3.20'));assert(!delivery.markdown.includes('999'));
   }else if(mode==='broken'||mode==='empty'){
    assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));
   }else if(mode==='markdown'){
    assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('999'));
   }else if(mode==='qualitative'){
-   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
+   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
   }else{
    assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('999'));assert(!delivery.markdown.includes('outside.invalid'));
    if(mode==='partial')assert(delivery.markdown.includes('安全的摘要'));
 
   }
+  if(mode==='single_ref')assert(!/\{(?:fact|table|chart):/.test(delivery.markdown),'single-brace references must not reach the user');
   assert.equal(queryCalls-before,1,'repair must not requery');
-  assert.equal(calls,['good','fenced'].includes(mode)?1:2,'exactly one optional repair, no retry loop');
+  assert.equal(calls,1,'exactly one native draft');
+  assert.equal(syntaxCalls,['broken','syntax_ok'].includes(mode)?1:0,'only malformed JSON gets one syntax request');
  }
  mode='good';calls=0;const before=queryCalls;
  const continued=await run('continue_query_result_for_user');
@@ -88,18 +99,19 @@ try{
  const audits=join(home,'active-results-v1','audit.jsonl');
  assert(existsSync(audits),'host audit must be persisted');
  if(existsSync(audits)){
-  const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('5.30'));assert(!text.includes('amount 合计'));
+  const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('amount 合计'));
   const traces=text.trim().split('\n').map(JSON.parse).filter(e=>e.numeric_verification?.numericDrafts?.length).map(e=>e.numeric_verification);
   assert(traces.length,'numeric draft diagnostics must persist into the host audit');
-  assert(traces.some(e=>e.numericDrafts.length===2&&e.numericDrafts[0].status==='repair'&&e.numericDrafts[1].stage==='repair'));
+  assert(traces.every(e=>e.numericDrafts.every(d=>d.stage!=='repair')),'no model rewrite stage');
+  assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='inference_failed')),'CLI failure must retain unavailable-draft diagnostics in actual runtime/store');
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='unbound_quantitative_text'))));
-  assert(!JSON.stringify(traces).includes('private'));
+  assert(!JSON.stringify(traces).includes('private'));assert(!JSON.stringify(traces).includes('5.30'));
 
  }
  const safe=safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:'initial',format:'json',status:'repair',id:sentinel,reasons:[{kind:'fact',code:'unsupported_or_invalid_definition',id:sentinel},{kind:'narrative',code:sentinel}]}]});
  assert(!JSON.stringify(safe).includes(sentinel));assert.equal(safe.numericDrafts[0].reasons.length,1);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:sentinel,format:'json',status:'repair'}]}).numericDrafts.length,0);
  assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:Array(30).fill(safe.numericDrafts[0])}).numericDrafts.length,4);
- console.log('numeric MCP: original+one repair, partial/failure host cards, no extra SQL, follow-up and receipt/audit isolation passed');
+ console.log('numeric MCP: single draft, partial/failure host cards, no extra SQL, follow-up and receipt/audit isolation passed');
 }finally{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

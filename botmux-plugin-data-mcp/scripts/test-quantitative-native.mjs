@@ -24,7 +24,7 @@ const server = createServer(async (req, res) => {
   const candidate = {schema_version:1,markdown:'观察如下。\n{{fact:total}}\n{{table:rows}}\n{{chart:trend}}',
     facts:{total:{expression:{op:'sum',input:{op:'source'},column:'a'}}},
     tables:{rows:{expression:{op:'source'}}},charts:{trend:{expression:{op:'source'},x:'day',series:[{column:'a',kind:'line'}]}}};
-  if(partialCase)candidate.markdown='错误数字 999 '+candidate.markdown;
+  if(partialCase)candidate.markdown='错误数字 999.99 '+candidate.markdown;
   const code = `import pathlib,json,base64\npathlib.Path('reply.md').write_text(${JSON.stringify(JSON.stringify(candidate))})\nfrom PIL import Image\nImage.new('RGB',(2,2),'white').save('outputs/custom.png')`;
   const command = `${quote(runtime.DATA_MCP_RESULT_CLI_PYTHON)} -c ${quote(code)}`;
   if (prior && String(prior.content).startsWith('Tool execution failed:')) toolFailed = true;
@@ -58,11 +58,11 @@ try {
         maxAttempts: 1, deadlineMs: Date.now() + 70000 }, envelope: { manifest: { row_count: 2, columns:[{name:'a'},{name:'day'}] }, rows: [{ a: '2', day:'2001-01-01' }, { a: 3, day:'2001-01-02' }] },
       question: 'Compute the synthetic total, using any suitable ordinary approach.', outputs: ['document'],
       numericVerification: true, ...(partialCase ? {numericRepair:{codes:[]}} : {}),
-      runtimeConfig: { value: key => key === 'DATA_MCP_RESULT_CLI_KIND' ? cliKind : runtime[key] }, validateNarrative: text => { assert(text.includes('a 合计：5')); assert(!text.includes('999')); } });
-    assert.equal(result.files.length,2);
+      runtimeConfig: { value: key => key === 'DATA_MCP_RESULT_CLI_KIND' ? cliKind : runtime[key] }, validateNarrative: text => { assert(text.includes('观察如下。\n5')); assert(!text.includes('a 合计：')); assert(!text.includes('999')); } });
+    assert.equal(result.files.length,1);
     assert.equal(result.audit.numericFacts,1);assert.equal(result.audit.numericTables,1);assert.equal(result.audit.numericCharts,1);
-    assert.equal(result.audit.numericStatus,'partial');
-    assert(result.markdown.includes('图表未经程序核验'));assert(result.markdown.includes('verified-trend.png'));
+    assert.equal(result.audit.numericStatus,partialCase?'partial':'verified');assert.equal(result.audit.numericOmittedImages,1);
+    assert(!result.markdown.includes('custom.png'));assert(result.markdown.includes('verified-trend.png'));
     assertQuantitativeSeal(result);
     assert.throws(()=>assertQuantitativeSeal({...result,markdown:result.markdown+'changed'}),/numeric_seal_changed/);
     const before=readFileSync(result.files[0].path);writeFileSync(result.files[0].path,'replaced');
@@ -76,7 +76,7 @@ try {
     assert.equal(process.env.PATH, parentPath);
     assert.equal(process.env.PYTHONPATH, parentPythonPath);
   }
-  console.log(cliKind + ' native task: program facts/tables/charts, partial delivery, custom-image warning and immutable final seals passed');
+  console.log(cliKind + ' native task: program facts/tables/charts, partial delivery, unreferenced custom-image omission and immutable final seals passed');
 } finally {
   server.closeAllConnections(); if (server.listening) await new Promise(resolve => server.close(resolve));
   rmSync(root, { recursive: true, force: true });

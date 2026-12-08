@@ -238,6 +238,7 @@ export async function handleClaudeInference(payload, res, context) {
   const reject = (fatal = false) => {
     if (ended) return;
     if (fatal) fail(invalid());
+    else if (context.recoverableFailures) fail(new Error('result_agent_model_request_failed'));
     finish('failed'); upstream?.destroy(); if (!res.headersSent) res.writeHead(502); res.end();
   };
   audit.modelAttemptCount++;
@@ -249,6 +250,13 @@ export async function handleClaudeInference(payload, res, context) {
       ...(config.endpoint.protocol === 'https:' ? { servername: config.endpoint.hostname } : {}),
     }, response => {
       status = response.statusCode; measurement.firstByte();
+      if (status === 401 || status === 403) {
+        audit.httpStatus = status; audit.providerErrorCategory = 'authentication';
+        fail(new Error(`result_agent_http_${status}`)); finish('failed');
+        if (!res.headersSent) res.writeHead(status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { type: 'api_error', message: 'private_provider_rejected' } }));
+        response.on('error', () => {}); response.destroy(); return;
+      }
       if (status !== 200) {
         audit.httpStatus = status;
         Object.assign(audit, providerFailureDiagnostic('', status));
@@ -258,6 +266,7 @@ export async function handleClaudeInference(payload, res, context) {
           Object.assign(audit, providerFailureDiagnostic(body, status));
           if (audit.providerErrorCategory === 'context_length') fail(new Error('result_agent_context_budget_exceeded'));
           else if (status >= 400 && status < 500 && ![408, 409, 429].includes(status)) fail(new Error(`result_agent_http_${status}`));
+          else if (context.recoverableFailures) fail(new Error('result_agent_model_request_failed'));
           finish('failed');
           // Return only a fixed error to the task. Upstream text may echo
           // prompts, protected rows or credentials and never crosses this bridge.
@@ -272,17 +281,22 @@ export async function handleClaudeInference(payload, res, context) {
         return;
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-      abortResponse = () => reject(true);
+      abortResponse = () => reject(!context.recoverableFailures);
       const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
         emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
       response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
       response.on('end', () => { if (ended) return; try { stream.finish(); finish('completed'); res.end(); } catch { reject(true); } });
-      response.on('error', () => reject(true));
-      response.on('close', () => { if (!response.complete) reject(true); });
+      response.on('error', () => reject(!context.recoverableFailures));
+      response.on('close', () => { if (!response.complete) reject(!context.recoverableFailures); });
     });
     requests.add(upstream);
-    timer = setTimeout(() => { fail(new Error('result_agent_timeout')); reject(); },
-      Math.max(1, Math.min(config.requestTimeoutMs ?? 300000, config.deadlineMs - Date.now())));
+    const remainingMs = Math.max(1, config.deadlineMs - Date.now());
+    const requestTimeoutMs = config.requestTimeoutMs ?? 300000;
+    // Classify the timer's limiting budget, not just the wall clock: timers
+    // may fire slightly early, which must never make an overall deadline local.
+    const localDeadline = requestTimeoutMs < remainingMs;
+    timer = setTimeout(() => { fail(new Error(status >= 400 && status < 500 && ![408,409,429].includes(status) ? `result_agent_http_${status}` : context.recoverableFailures && localDeadline && Date.now() < config.deadlineMs ? 'result_agent_model_request_timeout' : 'result_agent_timeout')); reject(); },
+      Math.max(1, Math.min(requestTimeoutMs, remainingMs)));
     upstream.on('error', () => { if (abortResponse) abortResponse(); else reject(); });
     // ClientRequest can close BEFORE IncomingMessage emits aborted/error.
     // Only the response handlers (or the deadline) may settle that response;

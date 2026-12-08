@@ -234,6 +234,20 @@ When the user describes a metric, topic, or business object instead of a table:
    for an explicit before/after comparison that needs the exact same validated
    SQL twice; never attempt a third run or ask for a caller-defined run count.
 
+When the CLI moves a Data MCP call into the background, its runtime notice is
+not a user-facing reply or proof of completion. If a progress update is useful,
+send a brief Chinese update with `botmux send`. End the waiting turn with
+exactly `BOTMUX_NOTHING_TO_SEND`. Do not append another summary or closing
+sentence in English or Chinese after the progress message; do not forward the
+runtime notice to the conversation. A background/submitted notice does not
+mean that the result has been delivered.
+
+When completion arrives, continue in Chinese and follow the mode-specific
+result-delivery rules above. If the host has already delivered the protected
+final, do not send its result, summary or attachments again, or issue another
+final just to close the turn. Only when the active mode requires the calling
+model to deliver the completed result should it send the Chinese final reply.
+
 When the user names a table directly:
 
 1. For `tchouse-c`, inspect metadata and available fields through
