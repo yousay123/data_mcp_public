@@ -109,6 +109,18 @@ class Kernel(unittest.TestCase):
         self.assertTrue(any('排序' in scope and '前 1 行' in scope for scope in provenance))
         self.assertIn('结果不完整',evaluate(incomplete,{'schema_version':1,'markdown':'{{fact:s}}','facts':{'s':fact(aggregate('sum','amount',limited))}})['markdown'])
         table=render_table(e.source);self.assertIn('| amount | id |',table);self.assertIn('12,345.6789',table);self.assertIn('000123',table)
+    def test_table_keeps_underscores_and_stars_without_breaking_cells(self):
+        # Independent text-only fixtures exercise punctuation, not business data.
+        source = {'manifest': {'columns': ['sample_key', 'label*text', 'pipe|label', 'line\nlabel']},
+                  'rows': [{'sample_key': 'SYNTH_A', 'label*text': 'note*value',
+                            'pipe|label': 'left|right', 'line\nlabel': 'line1\nline2\rline3'}]}
+        result = evaluate(source, {'schema_version': 1, 'markdown': '{{table:t}}',
+                                  'tables': {'t': {'expression': SOURCE}}})
+        self.assertEqual(result['status'], 'verified')
+        lines = [line for line in result['markdown'].splitlines() if line.startswith('| ')]
+        self.assertEqual(lines, [r'| sample_key | label*text | pipe\|label | line label |',
+                                 '| --- | --- | --- | --- |',
+                                 r'| SYNTH_A | note*value | left\|right | line1 line2 line3 |'])
     def test_qualitative_words_alone_do_not_invent_numeric_certification(self):
         result=evaluate(envelope,{'schema_version':1,'markdown':'每日波动和占比需要结合业务背景理解，不能直接推断原因。'})
         self.assertEqual(result['status'],'not_applicable')
@@ -152,7 +164,7 @@ class Kernel(unittest.TestCase):
            'charts':{'c':{'expression':SOURCE,'x':'channel','series':[{'column':'amount','kind':'bar'}]}}}
         r=evaluate(source,c); self.assertEqual(r['status'],'verified',r)
         inline=r['markdown'].split('> 计算范围：')[0]
-        self.assertIn(r'SYNTH\_B',inline); self.assertNotIn('排序',inline); self.assertNotIn('第 1 行',inline)
+        self.assertIn('SYNTH_B',inline); self.assertNotIn('排序',inline); self.assertNotIn('第 1 行',inline)
         self.assertNotIn('%%',r['markdown']);self.assertEqual(r['markdown'].count('%'),1)
         self.assertEqual(r['markdown'].count('计算范围：'),1)
         self.assertIn('排序',r['markdown']); self.assertIn('当前顺序第 1 行',r['markdown'])
@@ -196,8 +208,8 @@ class Kernel(unittest.TestCase):
         self.assertNotIn('〔范围',first);self.assertIn('10.00',first);self.assertNotIn('20.00',first)
         self.assertNotIn('〔范围',second);self.assertIn('20.00',second);self.assertNotIn('10.00',second)
         notes=r['markdown'].split('> 计算范围：')[1]
-        self.assertIn(r'筛选：channel = "SYNTH\_A"',notes)
-        self.assertIn(r'筛选：channel = "SYNTH\_B"',notes)
+        self.assertIn('筛选：channel = "SYNTH_A"',notes)
+        self.assertIn('筛选：channel = "SYNTH_B"',notes)
 
     def test_tight_body_budget_never_silently_discards_a_table(self):
         source={'manifest':{'columns':[{'name':'value','type':'Int64'}]},'rows':[{'value':3},{'value':5}]}
