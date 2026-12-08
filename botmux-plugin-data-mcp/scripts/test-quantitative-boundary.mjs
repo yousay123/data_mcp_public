@@ -121,13 +121,15 @@ try {
  execFileSync(args.python,['-c','from PIL import Image;import sys;Image.new("RGB",(2,2),"white").save(sys.argv[1])',custom]);
  const imageFile={path:custom,filename:'special.png',type:'chart'};
  const chartCandidate={...base,markdown:base.markdown+' {{chart:c}}',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
- for (const reference of ['', '![特殊图](special.png)', '[Image omitted] [特殊图](special.png)']) {
+ for (const reference of ['', '![特殊图](special.png)', '[Image omitted] [特殊图](special.png)', '![数值999.99](special.png)', '[数值999.99](special.png)']) {
    const result=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify({...chartCandidate,markdown:chartCandidate.markdown+' '+reference+' 未知999.99。'}),files:[imageFile]});
    assert.equal(result.files.length,reference?2:1);
    assert.equal(result.audit.numericOmittedImages,reference?0:1);
    assert.equal(result.markdown.includes('图表未经程序核验'),!!reference);
    assert.equal(result.markdown.includes('special.png'),!!reference);
    if(reference)assert.equal(result.markdown.match(/\(special.png\)/g).length,1,'explicit image is not appended again');
+   assert(!result.markdown.includes('999.99'));
+   assert(!result.markdown.includes(String.fromCharCode(0xfdd0)),'omission markers cannot survive in artifact labels');
    assertQuantitativeSeal(result);
  }
  const specialOnly=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify(base),files:[imageFile]});

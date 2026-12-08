@@ -696,8 +696,15 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})
     omitted = missing_facts + unmatched
     artifact_nodes = [m[0] for m in TOKEN.finditer(text) if m[1] in ('table', 'chart')]
-    artifact_nodes += [m[0] for m in re.finditer(r'!?\[[^\]\r\n]*\]\(<?([^\s<>]+)>?\)', text)
-                       if m[1] in resource_urls]
+    def preserve_resource(match):
+        if match[1] not in resource_urls: return match[0]
+        node = match[0]
+        if OMISSION in node:
+            node = ('![图表](' if node.startswith('!') else '[资源](') + match[1] + ')'
+        artifact_nodes.append(node)
+        return node
+    text = re.sub(r'!?\[[^\]\r\n]*\]\(<?([^\s<>]+)>?\)',
+                  preserve_resource, text)
     text = remove_omissions(text, artifact_nodes)
     used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
     if not text.strip() and not omitted:
