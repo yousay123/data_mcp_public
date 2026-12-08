@@ -290,6 +290,7 @@ def search_metadata_snapshot(
         "status": "success",
         "snapshot": _snapshot_summary(current, manifest),
         "matched_rows": len(matches),
+        **_candidate_selection(matches),
         "results": results,
     }
 
@@ -803,6 +804,7 @@ _ATTRIBUTE_COMMENT = re.compile(r"(?:名称|编号|编码|状态|类型|时间|�
 _METRIC_QUERY = re.compile(r"^([\u3400-\u9fff]{2,}?)(金额|笔数|数量|单量|收入|余额|手续费)$")
 _FAMILY_SUFFIX = re.compile(r"_(?:df|di|hi)$", re.IGNORECASE)
 _FAMILY_RESULT_LIMIT = 3
+_CANDIDATE_SUMMARY_LIMIT = 10
 
 
 def _metric_query_parts(term: str) -> tuple[str, ...]:
@@ -835,6 +837,54 @@ def _table_family(row: dict[str, Any]) -> tuple[str, ...]:
         "suffixed" if _FAMILY_SUFFIX.search(table) else "unsuffixed",
         _FAMILY_SUFFIX.sub("", table),
     )
+
+
+def _candidate_selection(matches: list[tuple[tuple[Any, ...], dict[str, Any]]]) -> dict[str, Any]:
+    # Limit this warning to equally relevant lexical candidates. Layer ordering
+    # alone is not evidence that their business meanings are interchangeable.
+    best_tier = matches[0][0][:3]
+    identity_fields = ("source_type", "backend_name", "database_name", "table_name")
+    physical: dict[tuple[str, ...], dict[str, Any]] = {}
+    definitions: dict[tuple[str, ...], dict[str, set[tuple[str, ...]]]] = {}
+    for key, row in matches:
+        if key[:3] != best_tier:
+            continue
+        identity = tuple(str(row.get(field) or "") for field in identity_fields)
+        physical.setdefault(identity, row)
+        columns = definitions.setdefault(_table_family(row), {})
+        column = str(row.get("column_name") or "")
+        signature = tuple(str(row.get(field) or "") for field in WHITELIST_FIELDS
+                          if field not in {"table_name", "full_path", "table_comment"})
+        columns.setdefault(column, set()).add(signature)
+    conflicts = {family for family, columns in definitions.items()
+                 if any(len(variants) > 1 for variants in columns.values())}
+    choices = set()
+    tables = []
+    for identity, row in physical.items():
+        family = _table_family(row)
+        # With equivalent field metadata, siblings are one selectable family.
+        # Missing source identity or conflicting definitions must not be merged.
+        choice = ("physical", identity) if family in conflicts or not all(identity[:3]) else ("family", family)
+        choices.add(choice)
+        tables.append({**dict(zip(identity_fields, identity)), "table_comment": row.get("table_comment")})
+    return {
+        "candidate_priority": str(matches[0][1].get("priority") or "").strip(),
+        "candidate_table_count": len(choices),
+        "candidate_definition_conflict": bool(conflicts),
+        "candidate_match_scope": "best_priority_query_and_field_match",
+        "candidate_tables": tables[:_CANDIDATE_SUMMARY_LIMIT],
+        "candidate_tables_truncated": len(tables) > _CANDIDATE_SUMMARY_LIMIT,
+        "requires_confirmation": len(choices) > 1 or bool(conflicts),
+        "selection_status": "candidates_only",
+        "selection_guidance": (
+            "排序和 priority 仅用于发现候选，不证明业务口径正确或用户已确认。"
+            "同优先级、同查询覆盖、同字段命中档位的多候选，先核对指标、业务日期、粒度、单位与覆盖范围，"
+            "展示无法排除的差异并让用户确认，再生成和执行 SQL。"
+            "候选数量在 limit 和兄弟表分组之前计算；摘要截断时须缩小关键词或展开候选。"
+            "字段元数据一致的兄弟表按族计，按已确认的业务规范选取，不单独重复确认；字段定义冲突仍须确认。"
+            "单一候选也不等于已确认；已有明确确认的计划可沿用。"
+        ),
+    }
 
 
 def _diversify_matches(

@@ -736,3 +736,119 @@ def test_example_priority_filter_and_limit_apply_after_diversification(tmp_path,
     assert len(found["results"]) == 2
     assert {r["priority"] for r in found["results"]} == {"1"}
     assert found["matched_rows"] == 4
+
+
+def test_example_same_priority_sources_require_confirmation_before_ranking_choice(tmp_path, monkeypatch):
+    rows = [
+        _example_row(table="dws_example_df", biz_definition="合成业务日期甲"),
+        _example_row(table="ads_example_df", biz_definition="合成业务日期乙"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert len(found["results"]) == 1
+    assert found["candidate_table_count"] == 2
+    assert found["candidate_priority"] == "1"
+    assert found["requires_confirmation"] is True
+    assert found["selection_status"] == "candidates_only"
+    assert {table["table_name"] for table in found["candidate_tables"]} == {
+        "dws_example_df", "ads_example_df"
+    }
+    assert found["candidate_tables_truncated"] is False
+
+
+def test_example_weaker_lexical_matches_do_not_force_confirmation(tmp_path, monkeypatch):
+    rows = [
+        _example_row(column="example_amount_usd"),
+        _example_row(table="dwd_example_df", column="example_amount"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="example_amount usd", limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+    assert found["selection_status"] == "candidates_only"
+
+
+def test_example_table_context_does_not_inflate_confirmation_scope(tmp_path, monkeypatch):
+    rows = [_example_row(column="example_amount", column_comment="合成 成功金额")]
+    rows += [_example_row(table=f"dws_example_{index}_df", column=f"other_{index}",
+                         table_comment="合成目录", column_comment="其它", biz_definition="其它")
+             for index in range(5)]
+    found = _search_example(tmp_path, monkeypatch, rows, query="合成 成功金额", limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+
+
+def test_example_equal_query_coverage_still_requires_equal_field_relevance(tmp_path, monkeypatch):
+    rows = [
+        _example_row(column_comment="alpha beta"),
+        _example_row(table="dws_example_other_df", column="other", table_comment="alpha beta",
+                     column_comment="unrelated", biz_definition="unrelated"),
+    ]
+    found = _search_example(tmp_path, monkeypatch, rows, query="alpha beta", limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+
+
+def test_example_candidate_summary_discloses_truncation_independently_of_page_limit(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{index}_df") for index in range(12)]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert len(found["results"]) == 1
+    assert found["candidate_table_count"] == len(rows)
+    assert len(found["candidate_tables"]) == 10
+    assert found["candidate_tables_truncated"] is True
+    assert found["requires_confirmation"] is True
+
+
+def test_example_equivalent_siblings_share_a_candidate_without_claiming_confirmation(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", table_comment=f"合成{suffix}粒度")
+            for suffix in ("df", "di", "hi")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert len(found["results"]) == 1
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+    assert found["candidate_definition_conflict"] is False
+    assert len(found["candidate_tables"]) == 3
+    assert found["selection_status"] == "candidates_only"
+
+
+def test_example_sibling_definition_conflicts_still_require_confirmation(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", biz_definition=f"合成定义{suffix}")
+            for suffix in ("df", "di")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 2
+    assert found["candidate_definition_conflict"] is True
+    assert found["requires_confirmation"] is True
+
+
+def test_example_siblings_with_missing_source_identity_are_not_assumed_equivalent(tmp_path, monkeypatch):
+    rows = [_example_row(table=f"dws_example_{suffix}", backend_name="") for suffix in ("df", "di")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 2
+    assert found["requires_confirmation"] is True
+
+
+def test_example_repeated_columns_are_one_unconfirmed_physical_table(tmp_path, monkeypatch):
+    rows = [_example_row(column=f"example_amount_{index}") for index in range(5)]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 1
+    assert found["requires_confirmation"] is False
+    assert found["selection_status"] == "candidates_only"
+
+
+@pytest.mark.parametrize("source_key", ["source_type", "backend_name", "database_name"])
+def test_example_confirmation_keeps_distinct_source_identities(tmp_path, monkeypatch, source_key):
+    rows = [_example_row(**{source_key: source}) for source in ("example_a", "example_b")]
+    found = _search_example(tmp_path, monkeypatch, rows, limit=1)
+    assert found["candidate_table_count"] == 2
+    assert found["requires_confirmation"] is True
+
+
+def test_example_confirmation_uses_the_best_matched_priority(tmp_path, monkeypatch):
+    rows = [_example_row(priority="2")]
+    rows += [_example_row(table=f"ads_example_{index}_df", priority="3") for index in range(3)]
+    found = _search_example(tmp_path, monkeypatch, rows)
+    assert found["candidate_table_count"] == 1
+    assert found["candidate_priority"] == "2"
+    assert found["requires_confirmation"] is False
+    filtered = search_metadata_snapshot(_settings(tmp_path), query="example", priority="3")
+    assert filtered["candidate_table_count"] == 3
+    assert filtered["candidate_priority"] == "3"
+    assert filtered["requires_confirmation"] is True
