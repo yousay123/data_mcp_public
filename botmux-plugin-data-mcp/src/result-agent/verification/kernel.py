@@ -6,6 +6,7 @@ operators and source column names, rather than model-authored metric titles.
 """
 import datetime
 import decimal
+import hashlib
 import json
 import math
 import re
@@ -18,7 +19,14 @@ POLICY = 'quantitative-v1'
 MAX_NODES = 4096
 MAX_TEXT = 50000
 MAX_CELLS = 50000
-NUMERIC_NOTICE = '> 数字轻检查只核对数值来源或程序计算，不证明用法正确；指标、日期、范围和结论仍需人工判断。'
+NUMERIC_NOTICE = '数字轻检查只核对数值来源或程序计算，不证明用法正确'
+OMISSION_NOTICE = '部分数字未能核验，已省略'
+
+
+def source_audit(kinds, entries):
+    entries = list(dict.fromkeys(entries))
+    digest = hashlib.sha256(json.dumps(entries, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+    return {'kinds': sorted(set(kinds)), 'count': len(entries), 'hash': digest}
 
 class Invalid(ValueError):
     pass
@@ -520,7 +528,7 @@ def render_table(table, columns=None, formatting=None, *, max_chars=MAX_TEXT, in
 
 # Explicit decimal/grouped/percent/currency formats only. This checks numeric
 # provenance, not the truth of a sentence, metric, date, currency or conclusion.
-from light_numbers import NumericSources, replace_unmatched
+from light_numbers import NumericSources, replace_unmatched, remove_omissions, OMISSION
 SINGLE_REFERENCE = re.compile(r'(?<!\{)\{(fact|table|chart):([^{}\r\n]{1,256})\}(?!\})')
 TOKEN = re.compile(r'\{\{(fact|table|chart):([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}')
 REFERENCE = re.compile(r'\{\{(fact|table|chart):([^{}\r\n]{1,256})\}\}')
@@ -677,19 +685,22 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     # Missing/invalid calculations are local markers, not grounds for dropping
     # a sentence. Keep the original Markdown layout unless a safety boundary
     # (unapproved resource/raw markup) requires filtering that node.
-    if not REFERENCE.sub('', text).strip() and not any((m[1], m[2]) in values for m in TOKEN.finditer(text)):
+    missing_facts = sum(m[1] == 'fact' and (m[1], m[2]) not in values for m in REFERENCE.finditer(text))
+    if not missing_facts and not REFERENCE.sub('', text).strip() and not any((m[1], m[2]) in values for m in TOKEN.finditer(text)):
         return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
-    text = REFERENCE.sub(lambda m: m[0] if (m[1], m[2]) in values else '（未核验）', text)
+    text = REFERENCE.sub(lambda m: m[0] if (m[1], m[2]) in values else OMISSION, text)
     if unsafe(text):
         segments = narrative_segments(text, resource_urls)
         kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)]
         text = '\n\n'.join(segment.strip() for segment in kept)
     text, unmatched = replace_unmatched(text, numeric_sources, tuple(resource_urls))
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})
+    omitted = missing_facts + unmatched
+    text = remove_omissions(text)
     used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
-    if not text.strip():
+    if not text.strip() and not omitted:
         return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
-    def scope_notes(keys):
+    def scope_audit(keys):
         groups = list(dict.fromkeys(scopes.get(key, ()) for key in keys if scopes.get(key)))
         entries = []
         for scope in groups:
@@ -697,11 +708,12 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
                 part = re.sub(r'^(?:(?:左项|右项)：)+', '', part)
                 detail = part.removeprefix(engine.source.scope).lstrip('，')
                 if detail and detail not in entries: entries.append(detail)
-        note = '\n\n> 计算范围：' + clean(engine.source.scope) if groups else ''
-        return note + ''.join('\n\n> ' + clean(entry) for entry in entries) + ('\n\n' + NUMERIC_NOTICE if keys or numeric_sources.checked else '')
+        return source_audit([kind for kind, _ in keys] or (['source'] if numeric_sources.checked else []),
+                            [engine.source.scope] + entries if groups or numeric_sources.checked else [])
     ordered_keys = list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text)))
-    context_note = scope_notes(ordered_keys)
-    suffix = '\n\n部分数字或产物未能核验，已就地标注或省略。' if errors else ''
+    context_note = '\n\n' + NUMERIC_NOTICE if ordered_keys or numeric_sources.checked or omitted else ''
+    if omitted: context_note += '\n\n' + OMISSION_NOTICE
+    suffix = '\n\n部分内容未能核验，已省略。' if errors and not omitted else ''
     def fixed_text(segment):
         return TOKEN.sub(lambda m: values[(m[1],m[2])] if m[1]!='table' else '', segment)
     # Reserve notices and artifact markup first. If free narrative itself fills
@@ -719,7 +731,8 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         suffix = '\n\n正文容量有限，部分段落未展示；已保留完整片段。' + suffix
         used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
         if not text.strip(): return source_fallback(envelope, errors)
-        context_note = scope_notes(list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text))))
+        context_note = '\n\n' + NUMERIC_NOTICE if used or numeric_sources.checked or omitted else ''
+        if omitted: context_note += '\n\n' + OMISSION_NOTICE
     fixed_size = len(fixed_text(text))
     table_occurrences = sum(m[1]=='table' for m in TOKEN.finditer(text))
     per_table = max(0, (MAX_TEXT-reserve-fixed_size-len(context_note)-len(suffix)) // max(1,table_occurrences))
@@ -732,17 +745,20 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         key = (match[1],match[2])
         value = values[key]
         return value if match[1] == 'fact' else '\n\n' + value + '\n\n'
-    rendered = TOKEN.sub(substitute, text) + context_note + suffix
+    rendered = TOKEN.sub(substitute, text) + suffix
     charts = [chart for chart in charts if ('chart',chart['id']) in used]
     status = 'partial' if errors or engine.incomplete else 'verified' if used or numeric_sources.checked else 'not_applicable'
     if engine.incomplete:
         rendered += '\n\n结果不完整或完整性未确认；上述内容仅基于已返回行，不能作为全量结果，不作完整性认证。'
     elif not used and not errors and not numeric_sources.checked:
         rendered += '\n\n本次未提供需要程序复算的数值片段；文字解释不属于程序认证范围。'
+    rendered += context_note
     require(len(rendered) <= MAX_TEXT)
     return {'status': status, 'markdown': rendered, 'charts': charts, 'source_complete': not engine.incomplete,
             'policy': POLICY, 'check_scope': 'numeric-source-only', 'fact_count': sum(k[0] == 'fact' for k in used),
-            'table_count': sum(k[0] == 'table' and bool(re.search(r'^\|', values[k], re.M)) for k in used), 'errors': errors}
+            'table_count': sum(k[0] == 'table' and bool(re.search(r'^\|', values[k], re.M)) for k in used), 'errors': errors,
+            'omitted_count': omitted,
+            'source_audit': scope_audit(list(dict.fromkeys((m[1],m[2]) for m in TOKEN.finditer(text))))}
 
 
 def source_fallback(envelope, errors):
@@ -754,15 +770,15 @@ def source_fallback(envelope, errors):
     engine = Engine(envelope)
     source = engine.source
     notice = '分析部分未能通过核验；以下由程序直接展示本次查询已返回的数据，不包含未通过的分析结论。'
-    notice += '\n\n' + NUMERIC_NOTICE
     if engine.incomplete:
         notice += '\n\n结果不完整或完整性未确认；已返回行不能代表全量。'
     if not source.rows:
         notice += '\n\n本次查询未返回数据行。'
-    table = render_table(source, max_chars=MAX_TEXT - len(notice) - 100)
-    return {'status': 'partial', 'markdown': notice + ('\n\n' + table if table else ''),
+    table = render_table(source, max_chars=MAX_TEXT - len(notice) - len(NUMERIC_NOTICE) - 100, include_scope=False)
+    return {'status': 'partial', 'markdown': notice + ('\n\n' + table if table else '') + '\n\n' + NUMERIC_NOTICE,
             'charts': [], 'source_complete': not engine.incomplete, 'policy': POLICY,
-            'fact_count': 0, 'table_count': 1 if re.search(r'^\|', table, re.M) else 0, 'errors': errors}
+            'fact_count': 0, 'table_count': 1 if re.search(r'^\|', table, re.M) else 0, 'errors': errors,
+            'source_audit': source_audit(['source'], [source.scope])}
 
 
 def evaluate(envelope, candidate, partial=False, resource_urls=()):

@@ -1,5 +1,5 @@
 import { parseQuantitativeJson } from './json-syntax.js';
-import { safeNumericDrafts } from './quantitative-audit.js';
+import { safeNumericDrafts, safeNumericSourceAudit } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -181,6 +181,8 @@ async function verifyCandidate({ candidate, envelope, source, files, outbound, t
     }
     return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
       audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
+        numericSourceAudit: safeNumericSourceAudit(result.source_audit),
+        numericOmittedCount: result.omitted_count ?? 0,
         numericCharts: generated.length, numericUnverifiedFiles: accepted.length, numericOmittedImages: omittedImages.length, ...syntaxAudit, numericDrafts } };
   } catch (error) {
     for (const file of generated) try { rmSync(file.path); } catch {}

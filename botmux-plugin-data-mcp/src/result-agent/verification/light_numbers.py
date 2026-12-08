@@ -15,6 +15,28 @@ DATE_OR_REFERENCE = re.compile(
     r'(?<![0-9])[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?![0-9])'
     r'|\{\{(?:fact|table|chart):[a-zA-Z][a-zA-Z0-9_]{0,63}\}\}')
 SCALES = {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}
+OMISSION = '\ufdd0numeric_omission\ufdd1'
+FORMAT_OR_MARKER = re.compile(r'（未核验）|\(未核验\)|' + NUMBER.pattern)
+
+
+def remove_omissions(text):
+    """Remove only omitted numeric slots and their now-empty local wrappers."""
+    marker = re.escape(OMISSION)
+    empty = marker + r'(?:[ \t]*(?:[,，、;；][ \t]*)?' + marker + r')*'
+    previous = None
+    while text != previous:
+        previous = text
+        text = re.sub(marker + r'[ \t]*(?:[%％]|[万亿KM](?:元)?|元)', OMISSION, text)
+        text = re.sub(r'([(（]+)[ \t]*' + empty + r'[ \t]*([)）]+)',
+                      lambda m: m[1][:-min(len(m[1]), len(m[2]))] + OMISSION
+                      + m[2][min(len(m[1]), len(m[2])):], text)
+        text = re.sub(r'(\*\*|__|\*|_)[ \t]*' + empty + r'[ \t]*\1', OMISSION, text)
+    def drop(match):
+        left = text[match.start()-1:match.start()] if match.start() else ''
+        right = text[match.end():match.end()+1]
+        # Keep English words apart; do not consume paragraph breaks.
+        return ' ' if match[0] != OMISSION and left.isascii() and left.isalnum() and right.isascii() and right.isalnum() else ''
+    return re.sub(r'[ \t]*' + marker + r'[ \t]*', drop, text)
 
 
 def numeric(value):
@@ -69,7 +91,7 @@ class NumericSources:
 
 
 def replace_unmatched(text, sources, resources=()):
-    """Replace just unmatched formatted numbers; leave all surrounding prose."""
+    """Mark unmatched formatted numbers for local omission, retaining prose."""
     # Dates and protocol references are metadata. Resource strings have already
     # passed the caller's URL allowlist and must not be rewritten bytewise.
     protected = [(m.start(), m.end()) for m in DATE_OR_REFERENCE.finditer(text)]
@@ -83,7 +105,7 @@ def replace_unmatched(text, sources, resources=()):
         nonlocal unmatched
         if any(match.start() < end and match.end() > start for start, end in protected): return match[0]
         sources.checked += 1
-        if sources.matches(match): return match[0]
+        if match['value'] is not None and sources.matches(match): return match[0]
         unmatched += 1
-        return '（未核验）'
-    return NUMBER.sub(replace, text), unmatched
+        return OMISSION
+    return FORMAT_OR_MARKER.sub(replace, text), unmatched
