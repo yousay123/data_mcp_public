@@ -356,7 +356,7 @@ do not themselves authorize a write.
 registered at all in single-model mode. Tool availability, not model-authored
 arguments, is the authoritative mode signal.
 - `refresh_metadata_snapshot`: accepts no model arguments and forwards only a host-injected `schedule_creator` owner/task/app identity to refresh the fixed dictionary snapshot.
-- `search_metadata_snapshot`: searches the verified signed current snapshot for candidate tables, fields, partitions, and definitions; snapshot failures stop the workflow and never fall back online.
+- `search_metadata_snapshot`: searches the verified signed current snapshot for candidate tables, fields, partitions, and definitions; snapshot failures stop the workflow and never fall back online. Within one priority, results rank by matched terms, then matches in the field itself, then layer (metric fields: dws > ads/dwd/dim > s > other; attribute fields: dim > dwd > dws/ads > s > other). Each table family returns at most 3 fields; the same field in `_df/_di/_hi` sibling tables is returned once with the others in `sibling_tables`. `matched_rows` is the total before collapsing: if the wanted table is missing, refine the keywords instead of assuming it does not exist.
 - `inspect_ck_subjects_by_table`: returns bounded access holders for explicit tables from the caller's configured entry point.
 - `inspect_ck_resources_by_subject`: returns bounded resources for explicit accounts/roles and includes direct/inherited members for requested roles.
 - `audit_ck_default_role_baseline`: schedule-only default-role baseline using the task creator's trusted identity.

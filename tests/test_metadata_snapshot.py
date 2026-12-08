@@ -528,3 +528,117 @@ def test_refresh_manifest_hashes_task_and_app_identity(tmp_path, monkeypatch) ->
     assert "cli_test" not in serialized
     assert manifest["task_id_hash"] == hashlib.sha256(b"task_test").hexdigest()
     assert manifest["lark_app_id_hash"] == hashlib.sha256(b"cli_test").hexdigest()
+
+
+def _metric_row(table: str, column: str) -> dict:
+    row = _row(table=table, column=column)
+    row["column_comment"] = "上账金额"
+    return row
+
+
+def test_metric_same_score_prefers_dws_then_ads_dwd_dim_then_s_then_other(
+    tmp_path, monkeypatch
+) -> None:
+    rows = [
+        _metric_row("risk_bill_df", "c1"),
+        _metric_row("s_bill_df", "c2"),
+        _metric_row("ads_bill_df", "c3"),
+        _metric_row("dws_bill_df", "c4"),
+    ]
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="账单", limit=10)
+
+    assert [item["table_name"] for item in found["results"]] == [
+        "dws_bill_df",
+        "ads_bill_df",
+        "s_bill_df",
+        "risk_bill_df",
+    ]
+    assert found["matched_rows"] == 4
+
+
+def test_match_count_precedes_layer(tmp_path, monkeypatch) -> None:
+    dws_partial = _row(table="dws_bill_df", column="fail_usd")
+    dws_partial["column_comment"] = "失败金额USD"
+    dws_partial["biz_definition"] = ""
+    dws_partial["table_comment"] = ""
+    dwd_full = _row(table="dwd_bill_df", column="suc_usd")
+    dwd_full["column_comment"] = "成功金额USD"
+    _install_source(monkeypatch, [dws_partial, dwd_full])
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="成功金额 USD", limit=10)
+
+    assert [item["table_name"] for item in found["results"]] == ["dwd_bill_df", "dws_bill_df"]
+
+
+def test_sibling_tables_collapse_and_columns_per_table_capped(tmp_path, monkeypatch) -> None:
+    rows = [_row(table=f"dws_bill{suffix}", column="amount") for suffix in ("_df", "_di", "_hi")]
+    rows += [_row(table="dwd_wide_df", column=f"col_{index}") for index in range(6)]
+    rows.append(_row(table="dwd_other_df", column="amount"))
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="账单", limit=10)
+
+    tables = [item["table_name"] for item in found["results"]]
+    assert tables == ["dws_bill_df", "dwd_other_df", "dwd_wide_df", "dwd_wide_df", "dwd_wide_df"]
+    assert found["results"][0]["sibling_tables"] == ["dws_bill_di", "dws_bill_hi"]
+    assert "sibling_tables" not in found["results"][1]
+    assert found["matched_rows"] == 10
+
+
+def test_collapsed_results_respect_limit(tmp_path, monkeypatch) -> None:
+    rows = [_row(table=f"dws_t{index}_df", column="amount") for index in range(5)]
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="账单", limit=2)
+
+    assert [item["table_name"] for item in found["results"]] == ["dws_t0_df", "dws_t1_df"]
+
+
+def test_attribute_same_score_prefers_dim_then_dwd_then_dws_ads_then_s(
+    tmp_path, monkeypatch
+) -> None:
+    rows = [
+        _row(table="s_merchant", column="merchant_name"),
+        _row(table="dws_bill_df", column="merchant_name"),
+        _row(table="dwd_bill_df", column="merchant_name"),
+        _row(table="dim_merchant", column="merchant_name"),
+    ]
+    for row in rows:
+        row["column_comment"] = "商户名称"
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="商户名称", limit=10)
+
+    assert [item["table_name"] for item in found["results"]] == [
+        "dim_merchant",
+        "dwd_bill_df",
+        "dws_bill_df",
+        "s_merchant",
+    ]
+
+
+def test_column_hit_precedes_layer_when_match_count_ties(tmp_path, monkeypatch) -> None:
+    dws_table_only = _row(table="dws_fx_df", column="bill_amount_usd")
+    dws_table_only["column_comment"] = "上账金额USD"
+    dws_table_only["table_comment"] = "上账、换汇金额汇总"
+    ads_column = _row(table="ads_label", column="fx_amount_usd")
+    ads_column["column_comment"] = "换汇金额USD"
+    _install_source(monkeypatch, [dws_table_only, ads_column])
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="换汇金额 USD", limit=10)
+
+    assert [item["table_name"] for item in found["results"]] == ["ads_label", "dws_fx_df"]

@@ -248,7 +248,7 @@ def search_metadata_snapshot(
     )
     wanted_priority = priority.strip() if isinstance(priority, str) and priority.strip() else None
     max_results = limit
-    matches: list[tuple[int, tuple[int, int, str], dict[str, Any]]] = []
+    matches: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     for row in _read_catalog(current / CATALOG_NAME):
         row_priority = str(row.get("priority") or "").strip()
         if wanted_priority is not None and row_priority != wanted_priority:
@@ -256,9 +256,20 @@ def search_metadata_snapshot(
         haystack = " ".join(str(row.get(field) or "") for field in WHITELIST_FIELDS).casefold()
         score = sum(1 for term in terms if term in haystack)
         if score:
-            matches.append((score, _priority_key(row_priority), row))
-    matches.sort(key=lambda item: (item[1], -item[0], _stable_row_key(item[2])))
-    results = [row for _, _, row in matches[:max_results]]
+            column_text = " ".join(
+                str(row.get(field) or "") for field in ("column_name", "column_comment")
+            ).casefold()
+            column_score = sum(len(term) for term in terms if term in column_text)
+            sort_key = (
+                _priority_key(row_priority),
+                -score,
+                -column_score,
+                _layer_rank(row),
+                _stable_row_key(row),
+            )
+            matches.append((sort_key, row))
+    matches.sort(key=lambda item: item[0])
+    results = _collapse_matches([row for _, row in matches], max_results)
     if not results:
         return {
             "status": "not_found",
@@ -271,6 +282,7 @@ def search_metadata_snapshot(
     return {
         "status": "success",
         "snapshot": _snapshot_summary(current, manifest),
+        "matched_rows": len(matches),
         "results": results,
     }
 
@@ -766,6 +778,73 @@ def _priority_key(priority: str) -> tuple[int, int, str]:
         return (2, int(priority), "")
     except ValueError:
         return (2, 2**31 - 1, priority)
+
+
+# 同一 priority、同样命中程度时的数仓分层顺序。指标字段（金额、笔数等）：dws 汇总层
+# 优先，其次 ads/dwd/dim，再次 s 贴源层，其余前缀（risk、payer 等）最后。属性字段
+# （名称、编号、状态、时间等）：dim 维表优先，其次 dwd，再次 dws/ads，然后 s、其余。
+_METRIC_LAYER_RANKS = {"dws": 0, "ads": 1, "dwd": 1, "dim": 1, "s": 2}
+_ATTRIBUTE_LAYER_RANKS = {"dim": 0, "dwd": 1, "dws": 2, "ads": 2, "s": 3}
+_OTHER_LAYER_RANK = 4
+_METRIC_COLUMN_PATTERN = re.compile(
+    r"金额|笔数|单量|数量|总额|收入|成本|手续费|余额|损益|利润|费用|占比|比例|环比|同比|"
+    r"(?:商户|用户|客户|订单|工单|人)数|量$|"
+    r"amount|amt|cnt|count|num_|_num|sum_|_sum|income|cost|fee|charge|balance|pnl|pct|ratio",
+    re.IGNORECASE,
+)
+# 每个表族（df/di/hi 兄弟表合并计）最多返回的命中字段数，避免一张宽表占满整页。
+MAX_COLUMNS_PER_TABLE = 3
+_TABLE_SUFFIX_PATTERN = re.compile(r"_(df|di|hi)$")
+
+
+def _layer_rank(row: dict[str, Any]) -> int:
+    table = str(row.get("table_name") or "").casefold()
+    prefix = table.split("_", 1)[0] if "_" in table else ""
+    column_text = f"{row.get('column_name') or ''} {row.get('column_comment') or ''}"
+    ranks = (
+        _METRIC_LAYER_RANKS
+        if _METRIC_COLUMN_PATTERN.search(column_text)
+        else _ATTRIBUTE_LAYER_RANKS
+    )
+    return ranks.get(prefix, _OTHER_LAYER_RANK)
+
+
+def _table_family(row: dict[str, Any]) -> tuple[str, str]:
+    table = str(row.get("table_name") or "")
+    return (str(row.get("database_name") or ""), _TABLE_SUFFIX_PATTERN.sub("", table))
+
+
+def _collapse_matches(rows: list[dict[str, Any]], max_results: int) -> list[dict[str, Any]]:
+    """按表族收敛已排序的命中行。
+
+    同一字段在 df/di/hi 兄弟表里各有一行时只保留排序最靠前的一行，其余表名写进
+    sibling_tables；每个表族最多保留 MAX_COLUMNS_PER_TABLE 个字段。
+    """
+    results: list[dict[str, Any]] = []
+    by_column: dict[tuple[str, str, str], dict[str, Any]] = {}
+    columns_per_family: dict[tuple[str, str], int] = {}
+    for row in rows:
+        family = _table_family(row)
+        column_key = (*family, str(row.get("column_name") or ""))
+        kept = by_column.get(column_key)
+        if kept is not None:
+            table = str(row.get("table_name") or "")
+            if table != kept.get("table_name") and table not in kept["sibling_tables"]:
+                kept["sibling_tables"].append(table)
+            continue
+        if len(results) >= max_results:
+            continue
+        if columns_per_family.get(family, 0) >= MAX_COLUMNS_PER_TABLE:
+            continue
+        columns_per_family[family] = columns_per_family.get(family, 0) + 1
+        item = dict(row)
+        item["sibling_tables"] = []
+        by_column[column_key] = item
+        results.append(item)
+    for item in results:
+        if not item["sibling_tables"]:
+            del item["sibling_tables"]
+    return results
 
 
 def _stable_row_key(row: dict[str, Any]) -> tuple[str, str, str]:
