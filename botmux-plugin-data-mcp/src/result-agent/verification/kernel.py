@@ -682,13 +682,12 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
         errors.append({'kind': 'narrative', 'code': 'missing_reference'})
     if errors and not partial:
         return {'status': 'repair', 'errors': errors, 'policy': POLICY}
-    # Missing/invalid calculations are local markers, not grounds for dropping
-    # a sentence. Keep the original Markdown layout unless a safety boundary
-    # (unapproved resource/raw markup) requires filtering that node.
+    # Mark unavailable references before dropping their containing clauses.
+    # Independent prose and existing resource/safety boundaries remain.
     missing_facts = sum(m[1] == 'fact' and (m[1], m[2]) not in values for m in REFERENCE.finditer(text))
     if not missing_facts and not REFERENCE.sub('', text).strip() and not any((m[1], m[2]) in values for m in TOKEN.finditer(text)):
         return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])
-    text = REFERENCE.sub(lambda m: m[0] if (m[1], m[2]) in values else OMISSION, text)
+    text = REFERENCE.sub(lambda m: m[0] if (m[1], m[2]) in values else OMISSION if m[1] == 'fact' else '', text)
     if unsafe(text):
         segments = narrative_segments(text, resource_urls)
         kept = [segment for segment in segments if any(char.isalnum() for char in segment) and not unsafe(segment)]
@@ -696,7 +695,10 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     text, unmatched = replace_unmatched(text, numeric_sources, tuple(resource_urls))
     if unmatched: errors.append({'kind':'narrative','code':'unbound_quantitative_text'})
     omitted = missing_facts + unmatched
-    text = remove_omissions(text)
+    artifact_nodes = [m[0] for m in TOKEN.finditer(text) if m[1] in ('table', 'chart')]
+    artifact_nodes += [m[0] for m in re.finditer(r'!?\[[^\]\r\n]*\]\(<?([^\s<>]+)>?\)', text)
+                       if m[1] in resource_urls]
+    text = remove_omissions(text, artifact_nodes)
     used = {(m[1],m[2]) for m in TOKEN.finditer(text)}
     if not text.strip() and not omitted:
         return source_fallback(envelope, errors + [{'kind': 'candidate', 'code': 'no_deliverable_content'}])

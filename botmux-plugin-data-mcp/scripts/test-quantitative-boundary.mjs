@@ -27,7 +27,8 @@ try {
  assert(provenance.markdown.startsWith(explanation),'model-authored computation explanation must remain');
  assert(!provenance.markdown.includes(marker),'program provenance must not appear in the user body');
  assert(!provenance.markdown.includes('计算范围：'));assert(!provenance.markdown.includes('筛选：'));
- assert(provenance.markdown.includes('另一个数：。'),'unverified numbers are omitted while their prose remains');
+ assert(!provenance.markdown.includes('另一个数'),'unverified numeric clauses must not leave fragments');
+ assert(provenance.markdown.includes('结果：5。'),'independent verified result must remain');
  assert(!provenance.markdown.includes('（未核验）'));assert.equal(provenance.audit.numericOmittedCount,1);
  const notice='数字轻检查只核对数值来源或程序计算，不证明用法正确';
  assert(provenance.markdown.endsWith('部分数字未能核验，已省略'));assert.equal(provenance.markdown.split(notice).length,2);
@@ -53,20 +54,20 @@ try {
  // Exercise all compatibility forms through JSON, the real Python child,
  // partial rendering and the immutable host seal (independent small decimals).
  const sourceRelation={op:'source'};
- const compatibility={schema_version:1,markdown:'**Summary**: {{fact:total}}, {{fact:ratio}}, {{fact:distinct}}; missing {{fact:absent}}.\n\nNext paragraph. {{table:scaled}}',
+ const compatibility={schema_version:1,markdown:'**Summary**: {{fact:total}}, {{fact:ratio}}, {{fact:distinct}}。missing {{fact:absent}}.\n\nNext paragraph. {{table:scaled}}',
   facts:{total:{expression:{op:'aggregate',input:sourceRelation,group_by:[],columns:{total:{op:'sum',column:'a'}}}},
    ratio:{expression:{op:'percent',left:{op:'field',column:'a'},right:{op:'field',column:'a'}},input:{op:'filter',input:sourceRelation,condition:{op:'eq',column:'a',value:'0.20'}}},
    distinct:{expression:{op:'count_distinct',input:sourceRelation},column:'a'}},
   tables:{scaled:{expression:{op:'select',input:sourceRelation,columns:{value:{op:'add',left:0.1,right:0.2}}}}}};
  const compatible=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(compatibility),partial:true});
- assert(compatible.markdown.includes('**Summary**: 0.30, 100.00%, 2; missing.\n\nNext paragraph.'));
+ assert(compatible.markdown.includes('**Summary**: 0.30, 100.00%, 2。\n\nNext paragraph.'));
  assert(compatible.markdown.includes('| 0.3 |'));assert(!compatible.markdown.includes('0.30000000000000004'));
  assert.equal(compatible.quantitativeSeal.status,'partial');assertQuantitativeSeal(compatible);
  assert(compatible.audit.numericDrafts.some(d=>d.reasons.some(r=>r.code==='missing_reference')));
  appendQuantitativeStorageNotice(good);assertQuantitativeSeal(good);
  assert.throws(()=>assertQuantitativeSeal({...good,markdown:good.markdown+'999'}),/numeric_seal_changed/);
- const wrong={...base,markdown:'只有 999.99 '+base.markdown};
- const marked=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)});assert(marked.markdown.includes('只有'));assert(!marked.markdown.includes('（未核验）'));assertQuantitativeSeal(marked);
+ const wrong={...base,markdown:'只有 999.99。'+base.markdown};
+ const marked=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong)});assert(!marked.markdown.includes('只有'));assert(!marked.markdown.includes('（未核验）'));assertQuantitativeSeal(marked);
  const partial=await verifyQuantitativeCandidate({...args,candidate:JSON.stringify(wrong),partial:true});
  assert(partial.markdown.includes('0.30'));assert(!partial.markdown.includes('999'));assert.equal(partial.quantitativeSeal.status,'partial');
  const fallback=await verifyQuantitativeCandidate({...args,candidate:'{}',partial:true,draftStage:'repair'});
@@ -121,7 +122,7 @@ try {
  const imageFile={path:custom,filename:'special.png',type:'chart'};
  const chartCandidate={...base,markdown:base.markdown+' {{chart:c}}',charts:{c:{expression:{op:'source'},x:'a',series:[{column:'a',kind:'line'}]}}};
  for (const reference of ['', '![特殊图](special.png)', '[Image omitted] [特殊图](special.png)']) {
-   const result=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify({...chartCandidate,markdown:chartCandidate.markdown+' '+reference}),files:[imageFile]});
+   const result=await verifyQuantitativeCandidate({...args,deadlineMs:Date.now()+30000,candidate:JSON.stringify({...chartCandidate,markdown:chartCandidate.markdown+' '+reference+' 未知999.99。'}),files:[imageFile]});
    assert.equal(result.files.length,reference?2:1);
    assert.equal(result.audit.numericOmittedImages,reference?0:1);
    assert.equal(result.markdown.includes('图表未经程序核验'),!!reference);

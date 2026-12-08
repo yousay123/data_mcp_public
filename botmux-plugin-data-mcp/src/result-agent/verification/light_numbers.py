@@ -19,24 +19,34 @@ OMISSION = '\ufdd0numeric_omission\ufdd1'
 FORMAT_OR_MARKER = re.compile(r'（未核验）|\(未核验\)|' + NUMBER.pattern)
 
 
-def remove_omissions(text):
-    """Remove only omitted numeric slots and their now-empty local wrappers."""
-    marker = re.escape(OMISSION)
-    empty = marker + r'(?:[ \t]*(?:[,，、;；][ \t]*)?' + marker + r')*'
-    previous = None
-    while text != previous:
-        previous = text
-        text = re.sub(marker + r'[ \t]*(?:[%％]|[万亿KM](?:元)?|元)', OMISSION, text)
-        text = re.sub(r'([(（]+)[ \t]*' + empty + r'[ \t]*([)）]+)',
-                      lambda m: m[1][:-min(len(m[1]), len(m[2]))] + OMISSION
-                      + m[2][min(len(m[1]), len(m[2])):], text)
-        text = re.sub(r'(\*\*|__|\*|_)[ \t]*' + empty + r'[ \t]*\1', OMISSION, text)
-    def drop(match):
-        left = text[match.start()-1:match.start()] if match.start() else ''
-        right = text[match.end():match.end()+1]
-        # Keep English words apart; do not consume paragraph breaks.
-        return ' ' if match[0] != OMISSION and left.isascii() and left.isalnum() and right.isascii() and right.isalnum() else ''
-    return re.sub(r'[ \t]*' + marker + r'[ \t]*', drop, text)
+def remove_omissions(text, preserved=()):
+    """Drop clauses containing unavailable numbers, never edit letters/units."""
+    if OMISSION not in text: return text
+    # Artifact references are separate display nodes, not numeric claims.
+    if preserved:
+        pattern = '(' + '|'.join(re.escape(node) for node in preserved) + ')'
+        return ''.join(part if part in preserved else remove_omissions(part)
+                       for part in re.split(pattern, text))
+    paragraphs = []
+    for paragraph in re.split(r'\n[ \t]*\n', text):
+        kept, start, depth = [], 0, 0
+        for at, char in enumerate(paragraph):
+            if char in '(（': depth += 1
+            elif char in ')）': depth = max(0, depth - 1)
+            # Keep a parenthesized phrase together, so dropping one clause
+            # cannot leave a dangling closing bracket in another clause.
+            if char == '\n' or (char in '，；、。' and not depth):
+                clause = paragraph[start:at + 1]
+                if OMISSION not in clause: kept.append(clause)
+                start = at + 1
+                if char == '\n': depth = 0
+        tail = paragraph[start:]
+        if OMISSION not in tail: kept.append(tail)
+        retained = ''.join(kept).rstrip()
+        if retained.endswith(('，', '；', '、')):
+            retained = retained[:-1] + ('。' if paragraph.rstrip().endswith('。') else '')
+        if retained.strip(): paragraphs.append(retained)
+    return '\n\n'.join(paragraphs)
 
 
 def numeric(value):
@@ -91,7 +101,7 @@ class NumericSources:
 
 
 def replace_unmatched(text, sources, resources=()):
-    """Mark unmatched formatted numbers for local omission, retaining prose."""
+    """Mark unmatched formatted numbers for clause omission."""
     # Dates and protocol references are metadata. Resource strings have already
     # passed the caller's URL allowlist and must not be rewritten bytewise.
     protected = [(m.start(), m.end()) for m in DATE_OR_REFERENCE.finditer(text)]

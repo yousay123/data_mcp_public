@@ -8,6 +8,7 @@ root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(root / 'src/result-agent/verification'))
 from kernel import Engine, Invalid, evaluate, render_fact, render_table, display, NUMERIC_NOTICE, OMISSION_NOTICE
 from charts import build_figure
+from light_numbers import OMISSION, remove_omissions
 
 # Independently constructed small decimal/count fixtures. The date base is a
 # fixed historical Monday; amount/count extrema intentionally fall on different
@@ -503,7 +504,7 @@ class Kernel(unittest.TestCase):
         typed = Engine({'manifest':{'columns':[{'name':c,'type':'Decimal(18,2)' if c=='amount' else 'String'} for c in rows[0]]},'rows':rows})
         self.assertEqual(len(typed.table(relation).rows),1)
 
-    def test_light_formats_only_and_number_replacement_never_deletes_prose(self):
+    def test_light_formats_only_and_omission_preserves_independent_prose(self):
         text = ('一个枚举值，一笔账目，金额最高的一天，两个指标。最近 7 天，第 3 名。'
                 '日期 2036-02-03 至 2036-02-09，也可写 2036.02.03。'
                 '金额 999.99 元，比例 12.3%，大数 8,765，整数金额 42元。USD999.99。结论保留。')
@@ -511,7 +512,7 @@ class Kernel(unittest.TestCase):
         self.assertEqual(result['status'],'partial')
         self.assertIn('一个枚举值，一笔账目，金额最高的一天，两个指标。最近 7 天，第 3 名。',result['markdown'])
         self.assertIn('2036.02.03',result['markdown'])
-        self.assertIn('金额，比例，大数，整数金额。USD。结论保留。',result['markdown'])
+        self.assertIn('结论保留。',result['markdown']);self.assertNotIn('整数金额',result['markdown'])
         self.assertNotIn('（未核验）',result['markdown'])
         self.assertEqual(result['errors'],[{'kind':'narrative','code':'unbound_quantitative_text'}])
 
@@ -551,7 +552,7 @@ class Kernel(unittest.TestCase):
         c=doc();c['markdown']='摘要保留，金额 999.99。\n\n{{fact:peak}}\n\n{{table:bad}}\n\n建议保留。'
         c['tables']={'bad':{'expression':{'op':'not_supported'}}}
         result=evaluate(envelope,c,True)
-        self.assertIn('摘要保留，金额。',result['markdown'])
+        self.assertIn('摘要保留。',result['markdown'])
         self.assertIn('建议保留',result['markdown']);self.assertIn('264.00',result['markdown'])
         self.assertNotIn('{{table:bad}}',result['markdown'])
         incomplete={'manifest':{**envelope['manifest'],'truncated':True},'rows':rows}
@@ -630,7 +631,8 @@ class Kernel(unittest.TestCase):
             self.assertEqual(result['status'],'partial')
             self.assertIn('保留摘要',result['markdown']);self.assertIn('保留建议',result['markdown'])
             self.assertNotIn(missing,result['markdown'])
-            self.assertIn('坏引用。',result['markdown'])
+            if missing.startswith('{fact:'): self.assertNotIn('坏引用',result['markdown'])
+            else: self.assertIn('坏引用。',result['markdown'])
 
     def test_partial_join_keeps_headings_and_unpaired_strong_does_not_swallow_prose(self):
         for marker in ['**','__']:
@@ -685,7 +687,7 @@ class Kernel(unittest.TestCase):
             result = evaluate(source, {'schema_version':1,'markdown':'Keep {{fact:x}} here.\n\nNext paragraph.',
                                       'facts':{'x':fact(ambiguous)}}, True)
             self.assertEqual(result['status'],'partial')
-            self.assertIn('Keep here.\n\nNext paragraph.',result['markdown'])
+            self.assertNotIn('Keep',result['markdown']);self.assertIn('Next paragraph.',result['markdown'])
             self.assertEqual(result['fact_count'],0)
 
     def test_outer_input_fields_resolve_one_row_and_reject_ambiguous_selection_locally(self):
@@ -703,7 +705,7 @@ class Kernel(unittest.TestCase):
             broken = {**candidate,'facts':{'g':{'expression':expression,'input':relation}}}
             result = evaluate(source,broken,True)
             self.assertEqual(result['status'],'partial')
-            self.assertIn('**Conclusion**:.\n\nNext paragraph.',result['markdown'])
+            self.assertNotIn('**Conclusion**:',result['markdown']);self.assertIn('Next paragraph.',result['markdown'])
             self.assertTrue(any(e['code']=='unsupported_or_invalid_definition' for e in result['errors']))
         with self.assertRaises((Invalid,KeyError)): Engine(source).fact(field('a'))
 
@@ -737,9 +739,9 @@ class Kernel(unittest.TestCase):
         self.assertEqual(evaluate(source,candidate)['status'],'verified')
         candidate['facts']['d']['expression'].pop('column')
         failed=evaluate(source,candidate,True)
-        self.assertEqual(failed['status'],'partial');self.assertIn('Days.',failed['markdown'])
+        self.assertEqual(failed['status'],'partial');self.assertNotIn('Days',failed['markdown'])
 
-    def test_invalid_references_mark_in_place_without_deleting_surrounding_markdown(self):
+    def test_missing_facts_drop_clauses_without_changing_other_reference_handling(self):
         source=self.compatibility_source()
         for kind in ['fact','table','chart']:
             for braces in ['{{%s:bad}}','{%s:bad}']:
@@ -747,33 +749,41 @@ class Kernel(unittest.TestCase):
                            kind+'s':{'bad':{'expression':{'op':'unsupported'}}}}
                 result=evaluate(source,candidate,True)
                 self.assertEqual(result['status'],'partial')
-                self.assertIn('**结论**：甲，乙正常。\n\n第二段。',result['markdown'])
+                if kind=='fact': self.assertNotIn('**结论**：甲',result['markdown'])
+                else: self.assertIn('**结论**：甲',result['markdown'])
+                self.assertNotIn('乙正常',result['markdown']);self.assertIn('第二段。',result['markdown'])
                 self.assertNotIn('分析部分未能通过核验',result['markdown'])
                 self.assertEqual(result['fact_count'],0);self.assertEqual(result['table_count'],0)
                 self.assertEqual(result['charts'],[])
                 self.assertTrue(any(e['code']=='missing_reference' for e in result['errors']))
         candidate={'schema_version':1,'markdown':'Safe {{fact:missing}}.\n\n[external](https://outside.invalid/)\n\nKeep this.', 'facts':{}}
         result=evaluate(source,candidate,True)
-        self.assertIn('Safe.',result['markdown']);self.assertIn('Keep this.',result['markdown'])
+        self.assertNotIn('Safe',result['markdown']);self.assertIn('Keep this.',result['markdown'])
         self.assertNotIn('https://',result['markdown'])
 
-    def test_omitted_numbers_remove_local_units_and_empty_wrappers_without_losing_prose(self):
+    def test_omitted_numbers_drop_affected_clauses_and_keep_independent_prose(self):
         # Independent integer scores, deliberately unrelated to omitted values.
         source={'manifest':{'columns':[{'name':'score','type':'Int64'}]},'rows':[{'score':2},{'score':5}]}
-        cases=[('笔数环比大涨 {{fact:missing}}%。','笔数环比大涨。',1),
-               ('金额（999.99万元），结论保留。','金额，结论保留。',1),
-               ('值 **((999.99%))**。','值。',1),
-               ('我是怎么算的：以 (999.99) 元作为基数。','我是怎么算的：以作为基数。',1),
-               ('Keep {{fact:missing}} here.','Keep here.',1),
-               ('旧标记（未核验）%，结论保留。','旧标记，结论保留。',1),
-               ('可核数 5.00%，未知（999.99%）。','可核数 5.00%，未知。',1),
-               ('区间（999.99%、888.88%）保留。','区间保留。',2)]
+        cases=[('笔数环比大涨 {{fact:missing}}%。','',1),
+               ('金额（999.99万元），结论保留。','结论保留。',1),
+               ('值 **((999.99%))**。','',1),
+               ('我是怎么算的：以 (999.99) 元作为基数。','',1),
+               ('Keep {{fact:missing}} here.','',1),
+               ('旧标记（未核验）%，结论保留。','结论保留。',1),
+               ('可核数 5.00%，未知（999.99%）。','可核数 5.00%。',1),
+               ('区间（999.99%、888.88%）保留。','',2),
+               ('7 天合计 999.99 笔、888.88元，日均 777.77万元。','',3),
+               ('笔数环比大涨 999.99%（金额 888.88%）','',2),
+               ('÷前日×999.99，','',1),
+               ('MDR 平均稳定，费率 999.99 MDR 平均。','MDR 平均稳定。',1),
+               ('KPI、MDR、万元户、元数据保留；未知 999.99 K。','KPI、MDR、万元户、元数据保留。',1),
+               ('未知（999.99%，括号说明）。结论保留。','结论保留。',1)]
         for text,expected,count in cases:
             with self.subTest(text=text):
                 result=evaluate(source,{'schema_version':1,'markdown':text+'\n\n第二段保留。'},True)
                 self.assertEqual(result['status'],'partial')
-                self.assertTrue(result['markdown'].startswith(expected+'\n\n第二段保留。'),
-                                'unverified numbers and their local wrappers must be omitted without deleting prose')
+                self.assertTrue(result['markdown'].startswith((expected+'\n\n' if expected else '')+'第二段保留。'),
+                                'unavailable numeric clauses must be omitted; independent prose must remain')
                 for forbidden in ['未核验）','999.99','()','（）','\ufdd0','\ufdd1']:
                     self.assertNotIn(forbidden,result['markdown'])
                 self.assertEqual(result['omitted_count'],count)
@@ -784,5 +794,17 @@ class Kernel(unittest.TestCase):
         only=evaluate(source,{'schema_version':1,'markdown':'999.99%'},True)
         self.assertEqual(only['omitted_count'],1);self.assertNotIn('| score |',only['markdown'])
         self.assertNotIn('分析部分未能通过核验',only['markdown'])
+
+    def test_omission_clause_cleanup_never_slices_words_or_leaves_operators(self):
+        for original in ['费率 × MDR 平均', '7 天合计 × 笔、×元，日均 ×万元。',
+                         '笔数环比大涨 ×%（金额 ×%）', '÷前日××，']:
+            with self.subTest(original=original):
+                # Only the final multiplication sign is the omitted numeric slot.
+                text=original.replace('×',OMISSION) if original!='÷前日××，' else '÷前日×'+OMISSION+'，'
+                self.assertEqual(remove_omissions(text),'')
+        for term in ['MDR','KPI','万元户','元数据']:
+            self.assertEqual(remove_omissions(term+' 正常。未知 '+OMISSION+'。'),term+' 正常。')
+        untouched='**正常结论**。\n\nMDR 与元数据保持原样。'
+        self.assertEqual(remove_omissions(untouched),untouched)
 
 if __name__=='__main__': unittest.main()
