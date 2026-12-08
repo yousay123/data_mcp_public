@@ -269,7 +269,8 @@ def search_metadata_snapshot(
             )
             matches.append((sort_key, row))
     matches.sort(key=lambda item: item[0])
-    results = _collapse_matches([row for _, row in matches], max_results)
+    named_tables = set(terms)
+    results = _collapse_matches([row for _, row in matches], max_results, named_tables)
     if not results:
         return {
             "status": "not_found",
@@ -789,7 +790,7 @@ _OTHER_LAYER_RANK = 4
 _METRIC_COLUMN_PATTERN = re.compile(
     r"金额|笔数|单量|数量|总额|收入|成本|手续费|余额|损益|利润|费用|占比|比例|环比|同比|"
     r"(?:商户|用户|客户|订单|工单|人)数|量$|"
-    r"amount|amt|cnt|count|num_|_num|sum_|_sum|income|cost|fee|charge|balance|pnl|pct|ratio",
+    r"(?:^|_)(?:amount|amt|cnt|count|num|sum|income|cost|fee|charge|balance|pnl|pct|ratio)(?:_|$|\s)",
     re.IGNORECASE,
 )
 # 每个表族（df/di/hi 兄弟表合并计）最多返回的命中字段数，避免一张宽表占满整页。
@@ -814,11 +815,14 @@ def _table_family(row: dict[str, Any]) -> tuple[str, str]:
     return (str(row.get("database_name") or ""), _TABLE_SUFFIX_PATTERN.sub("", table))
 
 
-def _collapse_matches(rows: list[dict[str, Any]], max_results: int) -> list[dict[str, Any]]:
+def _collapse_matches(
+    rows: list[dict[str, Any]], max_results: int, named_tables: set[str]
+) -> list[dict[str, Any]]:
     """按表族收敛已排序的命中行。
 
     同一字段在 df/di/hi 兄弟表里各有一行时只保留排序最靠前的一行，其余表名写进
-    sibling_tables；每个表族最多保留 MAX_COLUMNS_PER_TABLE 个字段。
+    sibling_tables；每个表族最多保留 MAX_COLUMNS_PER_TABLE 个字段。query 里直接写了
+    表名（或去掉 df/di/hi 后缀的表族名）时，该表族不限字段数，便于查看点名表的字段。
     """
     results: list[dict[str, Any]] = []
     by_column: dict[tuple[str, str, str], dict[str, Any]] = {}
@@ -834,7 +838,11 @@ def _collapse_matches(rows: list[dict[str, Any]], max_results: int) -> list[dict
             continue
         if len(results) >= max_results:
             continue
-        if columns_per_family.get(family, 0) >= MAX_COLUMNS_PER_TABLE:
+        table_named = (
+            str(row.get("table_name") or "").casefold() in named_tables
+            or family[1].casefold() in named_tables
+        )
+        if not table_named and columns_per_family.get(family, 0) >= MAX_COLUMNS_PER_TABLE:
             continue
         columns_per_family[family] = columns_per_family.get(family, 0) + 1
         item = dict(row)

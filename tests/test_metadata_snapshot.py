@@ -642,3 +642,36 @@ def test_column_hit_precedes_layer_when_match_count_ties(tmp_path, monkeypatch) 
     found = search_metadata_snapshot(settings, query="换汇金额 USD", limit=10)
 
     assert [item["table_name"] for item in found["results"]] == ["ads_label", "dws_fx_df"]
+
+
+def test_named_table_is_not_capped(tmp_path, monkeypatch) -> None:
+    rows = [_row(table="dwd_wide_df", column=f"col_{index}") for index in range(6)]
+    rows += [_row(table="dwd_wide_di", column=f"col_{index}") for index in range(6)]
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    by_table = search_metadata_snapshot(settings, query="dwd_wide_df", limit=20)
+    by_family = search_metadata_snapshot(settings, query="dwd_wide", limit=20)
+    by_topic = search_metadata_snapshot(settings, query="账单", limit=20)
+
+    assert len(by_table["results"]) == 6
+    assert len(by_family["results"]) == 6
+    assert by_family["results"][0]["sibling_tables"] == ["dwd_wide_di"]
+    assert len(by_topic["results"]) == 3
+
+
+def test_account_columns_are_attributes_not_metrics(tmp_path, monkeypatch) -> None:
+    rows = [
+        _row(table="dws_bill_df", column="account_currency"),
+        _row(table="dim_account", column="account_currency"),
+    ]
+    for row in rows:
+        row["column_comment"] = "账户币种"
+    _install_source(monkeypatch, rows)
+    settings = _settings(tmp_path)
+    _refresh(settings)
+
+    found = search_metadata_snapshot(settings, query="账户币种", limit=10)
+
+    assert [item["table_name"] for item in found["results"]] == ["dim_account", "dws_bill_df"]
