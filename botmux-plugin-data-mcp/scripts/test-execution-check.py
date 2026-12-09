@@ -117,7 +117,7 @@ class NumericExecutionCheck(unittest.TestCase):
         self.assertIn('- 独立项目。', result['markdown'])
         self.assertIn('独立段落。', result['markdown'])
         for text in [f'**错误 {wrong}。保留结论**。', f'**保留结论。错误 {wrong}**。',
-                     f'保留结论，\n错误 {wrong}。', f'保留结论、\n错误 {wrong}。']:
+                     f'错误 {wrong}。保留结论，', f'错误 {wrong}。保留结论、']:
             with self.subTest(text=text):
                 body = check(text)['markdown'].split('\n\n数字轻检查')[0]
                 self.assertEqual(body.count('**') % 2, 0)
@@ -144,7 +144,7 @@ class NumericExecutionCheck(unittest.TestCase):
                 self.assertIn(code, body)
                 self.assertIn('保留甲。', body)
                 self.assertIn('**独立乙**。', body)
-        body = check('**保留甲，**\n错误 87654.32元。')['markdown']
+        body = check('错误 87654.32元。**保留甲，**')['markdown']
         self.assertIn('**保留甲**', body)
         self.assertNotIn('甲，', body)
 
@@ -155,9 +155,41 @@ class NumericExecutionCheck(unittest.TestCase):
         self.assertEqual(result['omitted_types'], dict(amount=2, percentage=1, count=2, other=1))
         self.assertEqual(sum(result['omitted_types'].values()), result['omitted_count'])
         self.assertEqual(check('独立结论。')['omitted_types'], dict(amount=0, percentage=0, count=0, other=0))
-        # A scaled value without a monetary unit stays generic.
-        self.assertEqual(check('数量 123.45万。')['omitted_types']['other'], 1)
+        self.assertEqual(check('金额 123.45万。')['omitted_types']['amount'], 1)
         self.assertEqual(check('金额 123.45万元。')['omitted_types']['amount'], 1)
+
+    def test_unchanged_fenced_code_and_prose_keep_trailing_commas(self):
+        for fence in ['```', '~~~', '````', '~~~~']:
+            for newline in ['\n', '\r\n']:
+                with self.subTest(fence=fence, newline=newline):
+                    code = newline.join([fence + 'python', 'x = [2,', '    4,', ']', '', '', '**', fence])
+                    text = f'原样保留行，\n\n{code}\n\n错误 87654.32元。保留结论，'
+                    result = check(text)
+                    self.assertIn(code, result['markdown'])
+                    self.assertIn('原样保留行，', result['markdown'])
+                    self.assertIn('保留结论', result['markdown'])
+                    self.assertNotIn('保留结论，', result['markdown'])
+                    self.assertEqual(result['omitted_count'], 1)
+        for fence in ['```', '~~~']:
+            code = f'{fence}text\n**\nx = [2,\n{fence + fence[0]}'
+            self.assertIn(code, check(f'错误 87654.32元。\n\n{code}')['markdown'])
+            unclosed = f'{fence}text\n**\nx = [2,'
+            self.assertIn(unclosed, check(f'错误 87654.32元。\n\n{unclosed}')['markdown'])
+        # Code formatting protection must not turn code into unchecked evidence.
+        result = check('```text\n87654.32\n```')
+        self.assertEqual(result['omitted_count'], 1)
+        self.assertNotIn('87654.32', result['markdown'])
+
+    def test_bare_money_scales_are_amount_unless_a_nonmoney_unit_follows(self):
+        for scale in ['万', '亿']:
+            for space in ['', ' ']:
+                with self.subTest(scale=scale, space=space):
+                    self.assertEqual(check(f'金额 123.45{scale}。')['omitted_types']['amount'], 1)
+                    for unit in ['笔', '单', '人', '户']:
+                        result = check(f'数量 123.45{scale}{space}{unit}。')
+                        self.assertEqual(result['omitted_types']['amount'], 0)
+                        self.assertEqual(result['omitted_types']['count' if unit in ['笔', '单'] else 'other'], 1)
+        self.assertEqual(check('数量 123.45K。')['omitted_types']['other'], 1)
 
     def test_free_chart_protocol_preserved_without_parsing_configuration(self):
         chart='```vega-lite\n{"width":765,"data":{"values":[{"x":1,"y":2}]}}\n```'

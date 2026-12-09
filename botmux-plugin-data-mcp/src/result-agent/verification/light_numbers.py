@@ -30,23 +30,37 @@ def remove_omissions(text, preserved=()):
         pattern = '(' + '|'.join(re.escape(node) for node in preserved) + ')'
         return ''.join(part if part in preserved else remove_omissions(part)
                        for part in re.split(pattern, text))
+    lines = text.splitlines(keepends=True)
+    code_rows, fence = set(), None
+    for index, line in enumerate(lines):
+        if fence:
+            code_rows.add(index)
+            if re.fullmatch(r'[ \t]{0,3}' + re.escape(fence[0]) + '{' + str(len(fence)) + r',}[ \t]*\r?\n?', line): fence = None
+        else:
+            opening = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})', line)
+            if opening:
+                fence = opening[1]
+                code_rows.add(index)
+    code_mask, offset = bytearray(len(text)), 0
+    for index, line in enumerate(lines):
+        if index in code_rows: code_mask[offset:offset + len(line)] = b'\x01' * len(line)
+        offset += len(line)
     # Track original delimiter pairs across sentence cuts; a surviving half
     # must not pair with an unrelated paragraph's otherwise valid bold span.
     bold = []
     def protect_bold(match):
-        if not match['bold']: return match[0]
+        if not match['bold'] or code_mask[match.start()]: return match[0]
         marker = '\ufdd2' + chr(0x10000 + len(bold)) + '\ufdd3'
         bold.append(marker)
         return marker
     text = re.sub(
-        r'^[ \t]{0,3}(?P<fence>~{3,})[^\n]*\n[\s\S]*?^[ \t]{0,3}(?P=fence)[ \t]*(?=\n|$)'
-        r'|(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)'
+        r'(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)'
         r'|(?P<bold>(?<![\\*])\*\*(?!\*))', protect_bold, text, flags=re.M)
     lines, kept, at = text.splitlines(keepends=True), [], 0
     table_rows = set()
     for index, line in enumerate(lines):
         cells = line.strip().strip('|').split('|')
-        if index and '|' in line and '|' in lines[index - 1] and all(re.fullmatch(r'\s*:?-{3,}:?\s*', cell) for cell in cells):
+        if index not in code_rows and index and '|' in line and '|' in lines[index - 1] and all(re.fullmatch(r'\s*:?-{3,}:?\s*', cell) for cell in cells):
             table_rows.update((index - 1, index))
             following = index + 1
             while following < len(lines) and '|' in lines[following] and lines[following].strip():
@@ -54,6 +68,12 @@ def remove_omissions(text, preserved=()):
                 following += 1
     while at < len(lines):
         line = lines[at]
+        if at in code_rows:
+            # Keep fence/code formatting verbatim. Unmatched numbers still
+            # follow the existing source check; this is not an evidence bypass.
+            if OMISSION not in line: kept.append(line)
+            at += 1
+            continue
         item = re.match(r'^(\s*)(?:[-+*]|[0-9]+[.)、])[ \t]+', line)
         if item:
             # A wrapped/nested list is one item through its indented continuation.
@@ -78,16 +98,18 @@ def remove_omissions(text, preserved=()):
             if OMISSION not in line: kept.append(line)
         else:
             # Commas and enumeration commas are never sentence boundaries.
-            kept.append(''.join(part for part in re.findall(r'[^。！？；\n]*[。！？；\n]|[^。！？；\n]+$', line)
-                                if OMISSION not in part))
+            retained = ''.join(part for part in re.findall(r'[^。！？；\n]*[。！？；\n]|[^。！？；\n]+$', line)
+                               if OMISSION not in part)
+            if retained != line:
+                retained = re.sub(r'[，、,]+([ \t]*(?:\ufdd2[^\ufdd3]\ufdd3)?[ \t]*)(?=\r?\n|$)', r'\1', retained)
+            kept.append(retained)
         at += 1
     text = ''.join(kept)
     for index in range(0, len(bold), 2):
         pair = bold[index:index + 2]
         replacement = '**' if len(pair) == 2 and all(marker in text for marker in pair) else ''
         for marker in pair: text = text.replace(marker, replacement)
-    text = re.sub(r'[，、,]+([ \t]*(?:\*\*)?[ \t]*)(?=\n|$)', r'\1', text)
-    return re.sub(r'\n[ \t]*\n(?:[ \t]*\n)+', '\n\n', text).strip()
+    return text.strip()
 
 
 def numeric(value):
@@ -187,7 +209,7 @@ def replace_unmatched(text, sources, resources=()):
         unmatched += 1
         suffix = (match['suffix'] or '').strip()
         if suffix in ('%', '％'): kind = 'percentage'
-        elif currency or suffix.endswith('元'): kind = 'amount'
+        elif currency or suffix.endswith('元') or (suffix in ('万', '亿') and not re.match(r'[ \t]*[笔单人户]', text[match.end():])): kind = 'amount'
         elif re.match(r'[ \t]*(?:笔|单)(?![A-Za-z])', text[match.end():]): kind = 'count'
         else: kind = 'other'
         sources.omitted_types[kind] += 1
