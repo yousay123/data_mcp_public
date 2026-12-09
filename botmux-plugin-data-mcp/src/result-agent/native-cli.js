@@ -103,7 +103,7 @@ export async function runNativeQuantitativeFallback(options) {
     if (!options.numericVerification || !options.numericRecovery || !/^[a-f0-9-]{36}$/.test(taskId)) throw fail('invalid_task');
     const source = Buffer.from(JSON.stringify({ manifest: envelope.manifest, rows: envelope.rows }));
     const outbound = privateDirectory(resolve(installationDirectory(pluginHome), 'outbound'));
-    result = await verifyQuantitativeCandidate({ candidate: options.numericRecovery.candidate, envelope, source,
+    result = await verifyQuantitativeCandidate({ candidate: options.numericRecovery.candidate, envelope, source, pluginHome,
       files: [], outbound, taskId, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3',
       deadlineMs: config.deadlineMs, signal: controller.signal, partial: true, draftStage: 'fallback',
       trustedResourceUrls: options.trustedResourceUrls || [] });
@@ -563,7 +563,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     if (options.numericVerification) {
       let verified;
       try {
-        verified = await verifyQuantitativeCandidate({ candidate: finalText, envelope, source, files, outbound, taskId,
+        verified = await verifyQuantitativeCandidate({ candidate: finalText, envelope, source, files, outbound, taskId, pluginHome,
           python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs,
           signal: verificationAbort.signal, draftStage: 'initial', syntaxRepairBudget: options.syntaxRepairBudget,
           repairSyntax: !audit.hostToolEffectsPossible && options.repairQuantitativeSyntax ? async info => {

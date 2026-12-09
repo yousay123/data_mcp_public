@@ -12,5 +12,6 @@ target/
 .env
 node_modules/
 audit/*.jsonl
+active-results-v1/
 release/wheels/*.whl
 release/wheels/latest.txt
