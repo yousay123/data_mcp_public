@@ -108,7 +108,7 @@ function send(message) {
 function ok(id, result) {
   const context = modelEgressContext.getStore();
   send({ jsonrpc: '2.0', id, result: context?.protected
-    ? receiptOnlyToolResult(context.name, result) : result });
+    ? receiptOnlyToolResult(context.name, result, context.caller) : result });
 }
 
 function error(id, code, message, data) {
@@ -2256,7 +2256,7 @@ input.on('line', (line) => {
       protectedEgress = receiptOnlyEnabled(dataMcpModelMode(), caller,
         nonBlankProcessEnv('DATA_MCP_RESULT_DELIVERY_READ_POLICY'));
     } catch {}
-    modelEgressContext.run({ protected: protectedEgress, appId: caller?.requestLarkAppId, name: request.params?.name }, async () => {
+    modelEgressContext.run({ protected: protectedEgress, appId: caller?.requestLarkAppId, name: request.params?.name, caller }, async () => {
       try {
         await runPrivateToolCall(request, () => handleToolCall(request));
       } catch {

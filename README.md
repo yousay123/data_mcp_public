@@ -1,6 +1,6 @@
 # Data MCP
 
-面向 AI Agent 的只读数据访问 MCP 服务。项目提供身份绑定、SQL 安全检查、查询限额、元数据快照、审计与 BotMux/Kai 接入能力；仓库本身不包含任何数据库地址、账号、密码或组织内部配置。
+面向 AI Agent 的只读数据访问 MCP 服务。项目提供身份绑定、SQL 安全检查、查询限额、元数据快照、审计与 BotMux 接入能力；仓库本身不包含任何数据库地址、账号、密码或组织内部配置。
 
 ## 安全模型
 
@@ -121,7 +121,7 @@ python -m pip wheel --no-deps . -w dist
 - `tests/`：Python 回归测试。
 - `java-gateway/`：Java 网关组件。
 - `botmux-plugin-data-mcp/`：BotMux 插件描述与校验脚本。
-- `kai/`：Kai 启动入口示例。
+- [旧客户端入口迁移](docs/legacy-client-entry-migration.md)：清理历史客户端注册，避免旧启动器改动后端环境。
 
 ## 许可证
 
