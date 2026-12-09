@@ -1,4 +1,3 @@
-import { UNREQUESTED_CHART_INSTRUCTION } from '../src/result-agent/native-cli.js';
 import { safeQuantitativeAudit } from '../src/result-agent/quantitative-audit.js';
 import { quantitativeTestPython } from './quantitative-test-python.mjs';
 import assert from 'node:assert/strict';
@@ -15,7 +14,7 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
-let mode='good', calls=0, queryCalls=0, syntaxCalls=0, contentCalls=0;
+let mode='good', calls=0, queryCalls=0, syntaxCalls=0;
 const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,
  columns:[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}],
  rows:[{date:'2001-01-01',amount:'2.10',private:sentinel},{date:'2001-01-02',amount:'3.20',private:sentinel}],
@@ -28,18 +27,8 @@ const server=createServer(async(req,res)=>{
  if(req.url==='/v1/chat/completions'){
   const repair=JSON.parse(body);assert.equal(repair.tools,undefined);
   const info=JSON.parse(repair.messages.at(-1).content);
-  if(Array.isArray(info.feedback)){
-   contentCalls++;assert(info.envelope.rows.length===2);
-   assert(repair.messages[0].content.includes(UNREQUESTED_CHART_INSTRUCTION),'numeric revision retains the existing chart-intent instruction');
-   assert(info.feedback.every(item=>Object.keys(item).every(key=>['code','factId'].includes(key))));
-   assert(!JSON.stringify(info.feedback).includes(sentinel));
-   if(mode==='content_fail'){res.writeHead(503);res.end('{}');return;}
-   if(mode==='content_timeout')return;
-   let revised=info.candidate;
-   if(mode==='content_ok'){const next=JSON.parse(revised);next.facts.total.expression.op='sum';revised=JSON.stringify(next);}
-   res.end(JSON.stringify({choices:[{message:{content:revised},finish_reason:'stop'}]}));return;
-  }
-  syntaxCalls++;assert(info.offset===null || Number.isSafeInteger(info.offset));
+  syntaxCalls++;
+  if(['syntax_ok','broken'].includes(mode))assert(info.offset===null || Number.isSafeInteger(info.offset));
   const corrected=mode==='syntax_ok'?info.candidate.slice(0,-1):info.candidate;
   res.end(JSON.stringify({choices:[{message:{content:corrected},finish_reason:'stop'}]}));return;
  }
@@ -51,7 +40,7 @@ const server=createServer(async(req,res)=>{
  const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
   facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
   tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(['content_ok','content_fail','content_timeout'].includes(mode))candidate.facts.total.expression.op='unsupported_synthetic';
+ if(mode==='unsupported')candidate.facts.total.expression.op='unsupported_synthetic';
  if(mode==='single_ref')candidate.markdown=candidate.markdown.replaceAll('{{','{').replaceAll('}}','}');
  if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999.99。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
  if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='{{fact:missing}}';}
@@ -81,15 +70,15 @@ async function run(name='deliver_query_result_for_user',extra={}){
  return (await done)[0];
 }
 try{
- for(mode of ['good','content_ok','content_fail','content_timeout','syntax_ok','single_ref','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
-  calls=0;syntaxCalls=0;contentCalls=0;const before=queryCalls;const result=await run();
+ for(mode of ['good','unsupported','syntax_ok','single_ref','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
+  calls=0;syntaxCalls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);
   assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;
   assert(delivery,'failure or result must be handed to the existing user-visible host path');
   if(mode==='cli_crash'){
    assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
-  }else if(mode==='content_fail'||mode==='content_timeout'){
+  }else if(mode==='unsupported'){
    assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(!delivery.markdown.includes('5.30'));
    assert(delivery.markdown.includes('2.10'));assert(!delivery.markdown.includes('错误编号'));
   }else if(mode==='fail'){
@@ -109,7 +98,6 @@ try{
   assert.equal(queryCalls-before,1,'repair must not requery');
   assert.equal(calls,1,'exactly one native draft');
   assert.equal(syntaxCalls,['broken','syntax_ok'].includes(mode)?1:0,'only malformed JSON gets one syntax request');
-  assert.equal(contentCalls,['content_ok','content_fail','content_timeout','invalid_numeral','partial','fail','markdown'].includes(mode)?1:0,'only omitted numeric drafts receive one protected content request');
  }
  mode='good';calls=0;const before=queryCalls;
  const continued=await run('continue_query_result_for_user');
@@ -127,8 +115,8 @@ try{
    Object.keys(e.numericSourceAudit).sort().join(',')==='count,hash,kinds'
    && /^[a-f0-9]{64}$/.test(e.numericSourceAudit.hash)
    && e.numericSourceAudit.kinds.every(kind=>['source','fact','table','chart'].includes(kind))));
-  assert(traces.some(e=>e.numericContentRepairs===1&&e.numericOmittedBeforeRepair===1&&e.numericOmittedAfterRepair===0),'successful revision counts persist to audit');
-  assert(traces.some(e=>e.numericContentRepairs===1&&e.numericOmittedBeforeRepair===e.numericOmittedAfterRepair&&e.numericDrafts.some(d=>d.stage==='repair'&&d.status==='failed')),'failed revision retains first-draft audit');
+  assert(traces.every(e=>!['numericContentRepairs','numericOmittedBeforeRepair','numericOmittedAfterRepair'].some(key=>key in e)),
+   'removed content-revision counters must not persist');
   assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='inference_failed')),'CLI failure must retain unavailable-draft diagnostics in actual runtime/store');
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
   assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='unbound_quantitative_text'))));
@@ -143,5 +131,5 @@ try{
  assert.deepEqual(sourceAudit.numericSourceAudit,{kinds:['fact'],count:1,hash:'a'.repeat(64)});
  assert(!JSON.stringify(sourceAudit).includes(sentinel));
  assert(!safeQuantitativeAudit({numericStatus:'verified',numericSourceAudit:{kinds:['fact'],count:1,hash:sentinel}}).numericSourceAudit);
- console.log('numeric MCP: single native draft, one protected numeric revision, first-draft fallback, no extra SQL and receipt/audit isolation passed');
+ console.log('numeric MCP: single native draft, no numeric content revision, syntax-only correction, no extra SQL and receipt/audit isolation passed');
 }finally{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

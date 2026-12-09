@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { verifyQuantitativeCandidate, assertQuantitativeSeal } from '../src/result-agent/quantitative-verification.js';
 import { safeNumericDrafts, safeQuantitativeAudit } from '../src/result-agent/quantitative-audit.js';
-import { numericRepairFeedback } from '../src/result-agent/numeric-content-repair.js';
 import { ResultStore } from '../src/mcp/result-store.js';
 import { quantitativeTestPython } from './quantitative-test-python.mjs';
 
@@ -48,8 +47,6 @@ const cases = {
     assert.equal(result.status, 'partial'); assert.equal(result.fact_count, 1);
     assert.equal(result.omitted_count, 6); assert(result.markdown.includes('10.50'));
     assert(result.markdown.startsWith('独立结论保留。'));
-    assert.deepEqual(numericRepairFeedback(errors)[0], { code: 'unsupported_or_invalid_definition', factId: 'unknown' },
-      'internal revision feedback remains enums and fact id only');
     // Every named operation is represented, even below an unknown root or in
     // grouped/select definitions and predicate branches. Literal data is skipped.
     const all = 'source filter select aggregate sort limit and or eq ne gt ge lt le is_null not_null sum count count_distinct min max mean stddev range argmin argmax value add subtract multiply divide percent field weekday literal'.split(' ');

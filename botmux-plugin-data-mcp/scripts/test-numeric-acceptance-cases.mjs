@@ -22,8 +22,5 @@ const recovered=acceptanceRecord('daily',{markdown:'分析部分未能通过核�
 assert.equal(recovered.firstDraftAccepted,false);assert(recovered.programRecovery);assert(recovered.tableFallback);assert.equal(recovered.modelRepairCount,0);
 assert.equal(acceptanceRecord('daily',null,new Error('PRIVATE_ARBITRARY_ERROR_TEXT'),1).failureCode,'other');
 const syntax=acceptanceRecord('daily',{audit:{modelRepairCount:1,numericSyntaxRepairs:1}},null,2);
-assert.equal(syntax.modelRepairCount,1);assert.equal(syntax.syntaxRepairCount,1);assert.equal(syntax.contentRepairCount,0);
-const mapped=acceptanceRecord('daily',{audit:{modelRepairCount:3,numericSyntaxRepairs:1,numericDrafts:[{stage:'initial',status:'repair'},{stage:'syntax',status:'verified'}]}},null,2);
-assert.equal(mapped.contentRepairCount,0,'chunk/planning corrections are not numeric content rewrites');
-assert.equal(acceptanceRecord('daily',{audit:{numericDrafts:[{stage:'repair',status:'verified'}]}},null,2).contentRepairCount,1);
+assert.equal(syntax.modelRepairCount,1);assert.equal(syntax.syntaxRepairCount,1);
 console.log('real acceptance case definitions and report classification passed; NO real model was invoked by this unit test');
