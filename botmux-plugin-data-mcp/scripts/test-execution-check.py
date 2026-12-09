@@ -69,6 +69,24 @@ class NumericExecutionCheck(unittest.TestCase):
         self.assertEqual(result['status'],'verified')
         self.assertEqual(check('合计 7001 笔。',['7e3'])['omitted_count'],1)
 
+    def test_small_plain_counts_and_ranks_remain_without_printing(self):
+        # Separate fixed integer formulas for groups, display limit and rank.
+        groups, top, rank = 2 * 7, 2 ** 3, 2 * 3
+        text = f'共 {groups} 组。Top {top} 如下。前 {rank} 项占比高。'
+        result = check(text)
+        self.assertEqual(result['omitted_count'], 0)
+        self.assertIn(text, result['markdown'])
+        for value in ['0', '99', '+99', '-99', '0008']:
+            with self.subTest(value=value):
+                self.assertEqual(check(f'项目 {value} 个。')['omitted_count'], 0)
+
+    def test_integer_boundary_and_explicit_formats_stay_checked(self):
+        for text in ['100', '-100', '1001', '99.0', '0,008', '8元', '8万', '8亿', '8K', '8M', '8%', '8％', '8e0', '$8', '¥8', '￥ 8', '€8', '£8', '8 $']:
+            with self.subTest(text=text):
+                result = check(f'值 {text}。独立结论。')
+                self.assertEqual(result['omitted_count'], 1)
+                self.assertIn('独立结论', result['markdown'])
+
     def test_not_a_self_declared_ledger_or_formula_language(self):
         result=check('未经执行的计算 53.21。独立结论。')
         self.assertEqual(result['omitted_count'],1)

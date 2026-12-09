@@ -6,6 +6,7 @@ presence, never proof of its label, unit, date, scope or interpretation.
 from bisect import bisect_left
 import decimal
 import re
+import unicodedata
 from decimal import Decimal, localcontext
 
 NUMBER = re.compile(
@@ -132,6 +133,16 @@ def replace_unmatched(text, sources, resources=()):
     def replace(match):
         nonlocal unmatched
         if any(match.start() < end and match.end() > start for start, end in protected): return match[0]
+        # Small unformatted integers commonly describe list sizes/ranks. Keep
+        # currency, scale, percentage, decimal and grouped formats in scope.
+        before, after = match.start() - 1, match.end()
+        while before >= 0 and text[before] in ' \t': before -= 1
+        while after < len(text) and text[after] in ' \t': after += 1
+        currency = (before >= 0 and unicodedata.category(text[before]) == 'Sc'
+                    or after < len(text) and unicodedata.category(text[after]) == 'Sc')
+        if not currency and not (match['suffix'] or '').strip() and re.fullmatch(r'[+-]?[0-9]+', match['value']):
+            value = numeric(match['value'])
+            if value is not None and abs(value) < 100: return match[0]
         sources.checked += 1
         if match['value'] is not None and sources.matches(match): return match[0]
         unmatched += 1
