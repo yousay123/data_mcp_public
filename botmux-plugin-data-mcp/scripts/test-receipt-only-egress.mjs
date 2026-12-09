@@ -43,7 +43,7 @@ for (const name of resultTools) {
   }
 }
 for (const name of ['inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_table',
-  'audit_ck_default_role_baseline', 'refresh_metadata_snapshot']) {
+  'audit_ck_default_role_baseline']) {
   for (const row_count of [0, 1, 987654321]) {
     const body = { status: 'host_status_required', deliveryId, pluginId: 'data-mcp',
       row_count, rows: [{ secret: 'PRIVATE_ROW' }], columns: ['PRIVATE_ALIAS'],
@@ -58,6 +58,40 @@ for (const name of ['inspect_ck_resources_by_subject', 'inspect_ck_subjects_by_t
     assert.deepEqual(publicBody(name, { status, error_code: status, message: 'PRIVATE_DB_ERROR' }), { status: 'unknown' });
   }
 }
+// All snapshot metadata below is independently constructed, not copied from a
+// real refresh: three synthetic catalog entries and a fixed future timestamp.
+const snapshot = { status: 'success', version: '20990102T030405Z-0123abcd',
+  partition: '20990101', row_count: Array.from({ length: 3 }).length,
+  catalog_sha256: 'ab'.repeat(32), source_table: 'synthetic.dictionary' };
+const snapshotCaller = { callerSource: 'schedule_creator', senderType: 'user',
+  taskId: 'synthetic_refresh', turnId: 'schedule:synthetic_refresh:synthetic',
+  capturedAt: '2099-01-02T03:04:05.000Z', requestUserUnionId: 'on_do_not_echo' };
+const snapshotPublic = body => JSON.parse(receiptOnlyToolResult('refresh_metadata_snapshot',
+  payload(body), snapshotCaller).content[0].text);
+const audit = { caller_source: 'schedule_creator', sender_type: 'user',
+  task_id: snapshotCaller.taskId, turn_id: snapshotCaller.turnId, captured_at: snapshotCaller.capturedAt };
+assert.deepEqual(snapshotPublic({ ...snapshot, rows: ['PRIVATE_ROW'], message: 'PRIVATE_ERROR',
+  audit_context: { task_id: 'PRIVATE_UPSTREAM_ECHO' } }), { ...snapshot, audit_context: audit });
+for (const status of ['error', 'validation_error', 'not_found', 'failed']) {
+  assert.deepEqual(snapshotPublic({ status, error_code: 'metadata_snapshot_service_unreachable',
+    message: 'PRIVATE_ERROR', rows: ['PRIVATE_ROW'] }),
+  { status, error_code: 'metadata_snapshot_service_unreachable', audit_context: audit });
+}
+assert.deepEqual(snapshotPublic({ status: 'validation_error', issues: [
+  { code: 'metadata_snapshot_schedule_identity_required', message: 'PRIVATE_ERROR' }],
+}), { status: 'validation_error', error_code: 'metadata_snapshot_schedule_identity_required', audit_context: audit });
+assert.deepEqual(snapshotPublic({ status: 'error', error_code: 'PRIVATE_ERROR' }),
+  { status: 'error', error_code: 'metadata_snapshot_refresh_error', audit_context: audit });
+for (const [key, value] of [['version', 'PRIVATE_ERROR'], ['partition', 'PRIVATE_ERROR'],
+  ['row_count', '3'], ['row_count', -1], ['row_count', Number.MAX_SAFE_INTEGER + 1],
+  ['catalog_sha256', 'PRIVATE_ERROR']]) {
+  assert.deepEqual(snapshotPublic({ ...snapshot, [key]: value }),
+    { status: 'unknown', error_code: 'metadata_snapshot_receipt_invalid', audit_context: audit });
+}
+const invalidTable = snapshotPublic({ ...snapshot, source_table: 'PRIVATE_ERROR; SELECT secret' });
+assert(!Object.hasOwn(invalidTable, 'source_table'));
+assert.deepEqual(snapshotPublic({ status: 'unknown', error_code: 'PRIVATE_ERROR' }),
+  { status: 'unknown', audit_context: audit });
 assert.deepEqual(receiptOnlyPayload('get_query_delivery_status_for_user', {
   status: 'delivered', deliveryId, messageId: 'om_safe', attachmentMessageIds: ['om_file'],
   attachmentCount: 1, analysis: { chunk_count: 42 }, observedAt: 'PRIVATE_TIME',
