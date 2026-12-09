@@ -3,7 +3,7 @@ import { quantitativeTestPython } from './quantitative-test-python.mjs';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -103,6 +103,17 @@ try{
  const continued=await run('continue_query_result_for_user');
  assert(continued.result._meta.botmuxHostDelivery.markdown.includes('5.30'));
  assert.equal(queryCalls,before,'follow-up verifies its locked source without new SQL');
+ const diagnostics=join(home,'active-results-v1','numeric-rejections');
+ assert(existsSync(diagnostics),'installed worker must include and invoke the local diagnostic module');
+ const privateFiles=readdirSync(diagnostics).filter(name=>name.endsWith('.json'));
+ const privateDefinitions=privateFiles.flatMap(name=>{
+  const path=join(diagnostics,name);assert.equal(statSync(path).mode&0o777,0o600);
+  const text=readFileSync(path,'utf8');assert(!text.includes(sentinel));
+  return JSON.parse(text);
+ });
+ assert(privateDefinitions.some(record=>record.kind==='fact'&&record.definition.expression?.op==='unsupported_synthetic'),
+  'actual built MCP/worker must persist rejected definitions locally');
+ assert(privateDefinitions.every(record=>Object.keys(record).sort().join(',')==='definition,kind,taskId'));
  const audits=join(home,'active-results-v1','audit.jsonl');
  assert(existsSync(audits),'host audit must be persisted');
  if(existsSync(audits)){

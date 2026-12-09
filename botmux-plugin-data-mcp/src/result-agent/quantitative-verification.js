@@ -8,7 +8,25 @@ import { dirname, join } from 'node:path';
 
 const policy = 'quantitative-v1';
 const kernel = fileURLToPath(new URL('./verification/kernel.py', import.meta.url));
+const diagnosticWriter = fileURLToPath(new URL('./verification/rejected_definitions.py', import.meta.url));
 const hash = value => createHash('sha256').update(value).digest('hex');
+
+function captureRejectedDefinitions({ pluginHome, taskId, python, candidateJson, errors }) {
+  // A slow/full filesystem must not consume the verifier's delivery deadline.
+  // This local one-shot writer has no model/tools/network and its own alarm.
+  try {
+    const child = spawn(python, ['-E', '-s', '-B', diagnosticWriter], {
+      cwd: dirname(kernel), env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8' },
+      detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
+    const timer = setTimeout(() => child.kill('SIGKILL'), 750); timer.unref();
+    child.once('close', () => clearTimeout(timer)); child.on('error', () => {});
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify({ plugin_home: pluginHome, task_id: taskId, candidate_json: candidateJson,
+      errors: errors.filter(error => error.code === 'unsupported_or_invalid_definition')
+        .map(error => ({ kind: error.kind, id: error.id, code: error.code })) }));
+    child.unref();
+  } catch { /* private diagnostics never affect a result or expose raw errors */ }
+}
 export function quantitativePolicyEnabled({ protectedResult, appId, runtimeConfig }) {
   const configured = runtimeConfig.value('DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID');
   return protectedResult === true && typeof configured === 'string' && /^cli_[a-z0-9]+$/.test(configured)
@@ -62,7 +80,7 @@ export async function verifyQuantitativeCandidate(options) {
   }
 }
 
-async function verifyCandidate({ candidate, envelope, source, files, outbound, taskId, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial', repairSyntax, syntaxRepairBudget = { used: false }, syntaxDiagnostics }) {
+async function verifyCandidate({ candidate, envelope, source, files, outbound, taskId, pluginHome, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial', repairSyntax, syntaxRepairBudget = { used: false }, syntaxDiagnostics }) {
   if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
   // Pin attachments before any asynchronous syntax repair. A corrected JSON
   // response cannot re-bless a pathname replaced while the model was running.
@@ -129,6 +147,10 @@ async function verifyCandidate({ candidate, envelope, source, files, outbound, t
     });
     child.stdin.end(request);
   });
+  if (pluginHome && !signal?.aborted && Date.now() < deadlineMs) {
+    captureRejectedDefinitions({ pluginHome, taskId, python, candidateJson: ['json', 'fenced_json'].includes(format) ? decoded.text : undefined,
+      errors: result.errors || [] });
+  }
   const numericDrafts = safeNumericDrafts([...prefix, { stage: draftStage, format, status: result.status, reasons: result.errors }]);
   if(prefix.length) syntaxDiagnostics.drafts=numericDrafts;
   if (result.status === 'repair') {
