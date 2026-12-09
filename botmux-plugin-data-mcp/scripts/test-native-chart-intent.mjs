@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { runNativeResultTask, UNREQUESTED_CHART_INSTRUCTION } from '../src/result-agent/native-cli.js';
+import { runNativeResultTask, UNREQUESTED_CHART_INSTRUCTION, SOURCE_UNIT_INSTRUCTION } from '../src/result-agent/native-cli.js';
 
 // Exercise the real CLI task-input boundary with independent synthetic text.
 // This proves instruction delivery, not whether a real model follows it.
@@ -31,6 +31,7 @@ try {
       assert.equal(result.markdown.includes(UNREQUESTED_CHART_INSTRUCTION), !outputs.includes('chart'),
         'conditional chart guidance must depend on the requested chart category');
       assert(result.markdown.includes(`User request: ${question}`), 'original chart requests must remain available to the model');
+      assert(result.markdown.includes(SOURCE_UNIT_INSTRUCTION), 'the actual CLI task must carry source-unit guidance regardless of requested chart outputs');
       assert.equal(result.files.length, 0);
     }
   }

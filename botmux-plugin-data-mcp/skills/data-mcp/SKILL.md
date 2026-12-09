@@ -168,9 +168,11 @@ When the user describes a metric, topic, or business object instead of a table:
 4. Generate SQL only after the table and口径 are clear.
    Keep the evidence relevant and structured: project the product/category,
    currency/unit, value and effective time needed to answer the question.
-   For a required-complete multi-object result, include a full output-count
-   column in every row and pass result_requirements to deliver: set
-   expected_row_count_column to that column. When the result has summary rows,
+   Pass result_requirements only when SQL explicitly computes a dedicated total
+   OUTPUT row-count column in every result row (such as count() OVER ()); set
+   expected_row_count_column to that column. A per-row/group/day source count
+   is not the output count. If uncertain, omit result_requirements.
+   When the result has summary rows,
    also set required_summary (type_column/type_value/key_column/keys) from the
    approved SQL and the complete user-provided object list. Do not derive this
    contract by reading result data. The result process verifies equal row counts,

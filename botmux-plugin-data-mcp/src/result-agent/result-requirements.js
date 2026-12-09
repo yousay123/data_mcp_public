@@ -1,10 +1,11 @@
 // Declarative completeness checks execute inside the result boundary. They
 // never change the SQL, data or identity, and never return row values.
+export const OUTPUT_ROW_COUNT_GUIDANCE = 'Set only when the SQL explicitly computes a dedicated total OUTPUT row-count column, such as count() OVER (). This is not each row/group/day source-row count. If uncertain, omit result_requirements.';
 export const resultRequirementsSchema = {
   type: 'object', additionalProperties: false,
   description: 'Optional machine-checked completeness contract for a result that must be complete. Use column names/keys already defined by the approved SQL and user request, never values read back from results. Truncated/uncertain/LIMIT-bound results are rejected before model generation. This does not establish business semantics or database snapshot coverage.',
   properties: {
-    expected_row_count_column: { type: 'string', minLength: 1, maxLength: 200 },
+    expected_row_count_column: { type: 'string', minLength: 1, maxLength: 200, description: OUTPUT_ROW_COUNT_GUIDANCE },
     required_summary: { type: 'object', additionalProperties: false, properties: {
       type_column: { type: 'string', minLength: 1, maxLength: 200 },
       type_value: { type: 'string', minLength: 1, maxLength: 200 },

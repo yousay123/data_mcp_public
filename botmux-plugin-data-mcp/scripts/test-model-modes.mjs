@@ -9,6 +9,7 @@ import {join,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {installFakeBotmux} from './test-botmux-fixture.mjs';
 import {canonicalContext} from './test-result-context-fixture.mjs';
+import {OUTPUT_ROW_COUNT_GUIDANCE} from '../src/result-agent/result-requirements.js';
 import {sanitizeMetadataSearchResult} from '../src/mcp/metadata-search-result.js';
 const root=mkdtempSync(join(tmpdir(),'data-mcp-model-modes-'));
 const pluginRoot=dirname(dirname(fileURLToPath(import.meta.url)));
@@ -174,7 +175,8 @@ try{
  const enlarged=start('single',{DATA_MCP_SINGLE_RESULT_MAX_BYTES:'400000'});
  assert.deepEqual(payload(await enlarged.call('run_query_for_user',{sql:'SELECT synthetic_value',query_plan_id:'qplan_modes'})),runResult);await enlarged.close();
  runResult=undefined;
- const p=start('dual');const names=(await p.rpc('tools/list')).result.tools.map(t=>t.name);assert(!names.includes('run_query_for_user'));assert(names.includes('export_query_to_excel_file'));assert(names.includes('validate_sql_for_user'));assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
+ const p=start('dual');const listed=(await p.rpc('tools/list')).result.tools;const names=listed.map(t=>t.name);
+ assert.equal(listed.find(t=>t.name==='deliver_query_result_for_user').inputSchema.properties.result_requirements.properties.expected_row_count_column.description,OUTPUT_ROW_COUNT_GUIDANCE,'the advertised schema must carry completeness guidance');assert(!names.includes('run_query_for_user'));assert(names.includes('export_query_to_excel_file'));assert(names.includes('validate_sql_for_user'));assert(names.includes('deliver_query_result_for_user'));assert(names.includes('continue_query_result_for_user'));assert(names.includes('inspect_registered_resources_for_user'));
  assert.equal(payload(await p.call('data_mcp_identity_probe')).modelMode,'dual');
  assertMetadata(payload(await p.call('search_metadata_snapshot',{query:'example',limit:1})));
  await checkSiblingCandidate(p);
