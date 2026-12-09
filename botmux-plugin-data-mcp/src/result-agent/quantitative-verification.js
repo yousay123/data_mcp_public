@@ -1,32 +1,13 @@
-import { parseQuantitativeJson } from './json-syntax.js';
 import { safeNumericDrafts, safeNumericSourceAudit } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { constants, closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { dirname, join } from 'node:path';
-
-const policy = 'quantitative-v1';
-const kernel = fileURLToPath(new URL('./verification/kernel.py', import.meta.url));
-const diagnosticWriter = fileURLToPath(new URL('./verification/rejected_definitions.py', import.meta.url));
+import { dirname } from 'node:path';
+const policy = 'numeric-source-v2';
+const checker = fileURLToPath(new URL('./verification/numeric_check.py', import.meta.url));
 const hash = value => createHash('sha256').update(value).digest('hex');
 
-function captureRejectedDefinitions({ pluginHome, taskId, python, candidateJson, errors }) {
-  // A slow/full filesystem must not consume the verifier's delivery deadline.
-  // This local one-shot writer has no model/tools/network and its own alarm.
-  try {
-    const child = spawn(python, ['-E', '-s', '-B', diagnosticWriter], {
-      cwd: dirname(kernel), env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8' },
-      detached: true, windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
-    const timer = setTimeout(() => child.kill('SIGKILL'), 750); timer.unref();
-    child.once('close', () => clearTimeout(timer)); child.on('error', () => {});
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify({ plugin_home: pluginHome, task_id: taskId, candidate_json: candidateJson,
-      errors: errors.filter(error => error.code === 'unsupported_or_invalid_definition')
-        .map(error => ({ kind: error.kind, id: error.id, code: error.code })) }));
-    child.unref();
-  } catch { /* private diagnostics never affect a result or expose raw errors */ }
-}
 export function quantitativePolicyEnabled({ protectedResult, appId, runtimeConfig }) {
   const configured = runtimeConfig.value('DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID');
   return protectedResult === true && typeof configured === 'string' && /^cli_[a-z0-9]+$/.test(configured)
@@ -64,160 +45,49 @@ export function assertQuantitativeSeal(authored) {
   }
 }
 
-export async function verifyQuantitativeCandidate(options) {
-  const syntaxDiagnostics = {};
-  try { return await verifyCandidate({...options,syntaxDiagnostics}); }
-  catch(error) {
-    if(syntaxDiagnostics.drafts?.length && !error.numericSyntaxAudit) {
-      const code=({result_agent_numeric_verifier_failed:'verifier_failed',result_agent_timeout:'overall_timeout',
-        result_agent_cli_stopped:'cancelled',result_agent_parent_disconnected:'parent_disconnected'})[error.message] || 'output_rejected';
-      error.numericSyntaxAudit={numericStatus:'failed',numericSyntaxRepairs:1,
-        numericSyntaxRepairMs:Math.max(0,Date.now()-syntaxDiagnostics.started),
-        numericDrafts:safeNumericDrafts([...(error.numericDrafts||syntaxDiagnostics.drafts),
-          {stage:'finalize',format:'unavailable',status:'failed',reasons:[{kind:'candidate',code}]}])};
-    }
-    throw error;
-  }
-}
-
-async function verifyCandidate({ candidate, envelope, source, files, outbound, taskId, pluginHome, python = 'python3', deadlineMs, signal, partial = false, trustedResourceUrls = [], draftStage = 'initial', repairSyntax, syntaxRepairBudget = { used: false }, syntaxDiagnostics }) {
+export async function verifyQuantitativeCandidate({ candidate, envelope, source, files, python = 'python3', deadlineMs, signal, trustedResourceUrls = [], draftStage = 'initial', executionSources = {} }) {
   if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
-  // Pin attachments before any asynchronous syntax repair. A corrected JSON
-  // response cannot re-bless a pathname replaced while the model was running.
-  const attachmentSnapshots = files.map(file => artifactSnapshot(file.path));
-  let decoded = parseQuantitativeJson(candidate), prefix = [], syntaxAudit = {};
-  if (decoded.format === 'invalid_json' && repairSyntax && !syntaxRepairBudget.used) {
-    syntaxRepairBudget.used = true;
-    const started = Date.now(); syntaxDiagnostics.started=started;
-    prefix = [{ stage: draftStage, format: 'invalid_json', status: 'repair', reasons: [{kind:'candidate',code:'invalid_candidate'}] }];
-    syntaxDiagnostics.drafts=prefix;
-    try {
-      const repaired = await repairSyntax({ candidate: decoded.text, offset: decoded.offset, signal });
-      if(signal?.aborted) throw new Error('result_agent_cli_stopped');
-      if(Date.now() >= deadlineMs) throw new Error('result_agent_timeout');
-      const next = typeof repaired === 'string' ? parseQuantitativeJson(repaired) : null;
-      // A syntax-only attempt must return JSON, never silently reinterpret it
-      // as free Markdown. Structural/content checks remain the same afterwards.
-      if (next && ['json','fenced_json'].includes(next.format)) decoded = next;
-      draftStage = 'syntax';
-    } catch (error) {
-      const fatal = Date.now() >= deadlineMs || signal?.aborted
-        || !['result_agent_model_request_failed','result_agent_model_request_timeout'].includes(error.message);
-      const code = ({result_agent_model_request_failed:'model_request_failed',result_agent_model_request_timeout:'model_request_timeout',
-        result_agent_http_401:'authentication_failed',result_agent_http_403:'authentication_failed',
-        result_agent_cli_stopped:'cancelled',result_agent_timeout:'overall_timeout',result_agent_parent_disconnected:'parent_disconnected'})[error.message] || 'output_rejected';
-      prefix.push({stage:'syntax',format:'unavailable',status:'failed',reasons:[{kind:'model',code}]});
-      if (fatal) {
-        error.numericSyntaxAudit = { numericStatus:'failed', numericDrafts:safeNumericDrafts(prefix), numericSyntaxRepairs:1, numericSyntaxRepairMs:Math.max(0,Date.now()-started) };
-        throw error;
-      }
-      draftStage = 'fallback';
-    }
-    syntaxAudit = { numericSyntaxRepairs:1, numericSyntaxRepairMs:Math.max(0,Date.now()-started) };
-  }
-  const { parsed, format } = decoded;
-  const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
-  const localImages = files.map(file => encodeURIComponent(file.filename));
-  const request = JSON.stringify({ envelope, candidate: parsed,
-    // Keep numeric tokens exact for Python Decimal; JS parsing only classifies
-    // syntax and must not round a fractional constant into an allowed integer.
-    ...(['json', 'fenced_json'].includes(format) ? { candidate_json: decoded.text } : {}),
-    partial, attachments, resource_urls: [...trustedResourceUrls, ...localImages] });
+  const snapshots = files.map(file => artifactSnapshot(file.path));
+  const request = JSON.stringify({ envelope, candidate,
+    execution_outputs: executionSources.outputs || [], execution_incomplete: executionSources.incomplete === true,
+    resource_urls: [...trustedResourceUrls, ...files.flatMap(file => [file.filename, encodeURIComponent(file.filename)])] });
   const result = await new Promise((resolve, reject) => {
-    // A fresh allowlisted env ignores task/user PYTHONPATH. Only shipped trusted code is imported;
-    // charts.py is imported explicitly by kernel.py from its own directory.
-    const child = spawn(python, ['-E', '-s', '-B', kernel], { cwd: dirname(kernel), env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8',
-      MPLCONFIGDIR: join(outbound, '.numeric-mpl-cache') }, stdio: ['pipe', 'pipe', 'pipe'], signal });
+    const child = spawn(python, ['-E', '-s', '-B', checker], { cwd: dirname(checker),
+      env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'], signal });
     const timer = setTimeout(() => child.kill('SIGKILL'), Math.max(1, Math.min(30000, deadlineMs - Date.now())));
     let text = '', bytes = 0;
-    child.stdout.on('data', chunk => { bytes += chunk.length; if (bytes > 24*1024*1024) child.kill('SIGKILL'); else text += chunk; });
-    // Warnings from ordinary rendering can include source labels; stay private.
-    child.stderr.resume();
-    child.stdin.on('error', () => {});
+    child.stdout.on('data', chunk => { bytes += chunk.length; if (bytes > 1024 * 1024) child.kill('SIGKILL'); else text += chunk; });
+    child.stderr.resume(); child.stdin.on('error', () => {});
     child.once('error', () => { clearTimeout(timer); reject(new Error('result_agent_numeric_verifier_failed')); });
     child.once('close', code => {
       clearTimeout(timer);
-      if (Date.now() >= deadlineMs || signal?.aborted) { reject(new Error('result_agent_timeout')); return; }
+      if (Date.now() >= deadlineMs || signal?.aborted) return reject(new Error('result_agent_timeout'));
       try {
-        if (code !== 0 || bytes > 24*1024*1024) throw new Error();
         const value = JSON.parse(text);
-        if (value.policy !== policy || !['verified', 'partial', 'repair', 'not_applicable'].includes(value.status)) throw new Error();
+        if (code !== 0 || value.policy !== policy || !['verified', 'partial', 'not_applicable'].includes(value.status)) throw new Error();
         resolve(value);
       } catch { reject(new Error('result_agent_numeric_verifier_failed')); }
     });
     child.stdin.end(request);
   });
-  if (pluginHome && !signal?.aborted && Date.now() < deadlineMs) {
-    captureRejectedDefinitions({ pluginHome, taskId, python, candidateJson: ['json', 'fenced_json'].includes(format) ? decoded.text : undefined,
-      errors: result.errors || [] });
-  }
-  const numericDrafts = safeNumericDrafts([...prefix, { stage: draftStage, format, status: result.status, reasons: result.errors }]);
-  if(prefix.length) syntaxDiagnostics.drafts=numericDrafts;
-  if (result.status === 'repair') {
-    const error = new Error('result_agent_numeric_validation_failed');
-    error.numericDrafts = numericDrafts;
-    throw error;
-  }
   if (Date.now() >= deadlineMs || signal?.aborted) throw new Error('result_agent_timeout');
+  files.forEach((file, index) => {
+    if (artifactHash(file.path) !== snapshots[index].digest) throw new Error('result_agent_numeric_artifact_changed');
+  });
+  // Preserve the common attachment workflow; source checking does not certify
+  // image/workbook contents or impose a second file-generation protocol.
   let markdown = result.markdown;
-  const generated = [];
-  try {
-    for (const chart of result.charts) {
-      const filename = `verified-${chart.id}.png`, path = join(outbound, `result-agent-${taskId}-${randomUUID()}-${filename}`);
-      const bytes = Buffer.from(chart.image_base64, 'base64');
-      if (bytes.length > 8*1024*1024 || !bytes.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) throw new Error('result_agent_numeric_chart_invalid');
-      writeFileSync(path, bytes, { mode: 0o600, flag: 'wx' });
-      generated.push({ path, filename, type: 'chart' });
-      const marker = `{{verified_chart:${chart.id}}}`;
-      const placed = `${chart.caption ? `> ${chart.caption}\n\n` : ''}![${result.source_complete === false ? '结果不完整的数据图' : '已核验数据图'}](${filename})`;
-      markdown = markdown.includes(marker) ? markdown.replaceAll(marker, placed) : markdown + '\n\n' + placed;
-    }
-    // Existing arbitrary outputs remain available. They are not certified by a
-    // model-provided ledger/hash and cannot silently inherit the verified badge.
-    // Only explicit Markdown destinations count as references, never a bare
-    // filename or a substring. Use the retained body, before appending images.
-    const referenced = file => {
-      const targets = new Set([file.filename, encodeURIComponent(file.filename)]);
-      return [...markdown.matchAll(/!?\[[^\]\r\n]*\]\(<?([^\s<>]+)>?(?:[ \t]+["'][^\r\n]*["'])?\)/g)]
-        .some(match => targets.has(match[1]));
-    };
-    const images = files.filter((file,index)=>result.image_attachments.includes(index));
-    const omittedImages = generated.length ? images.filter(file=>!referenced(file)) : [];
-    const accepted = images.filter(file=>!omittedImages.includes(file));
-    const discardedFiles = files.filter(file=>!accepted.includes(file));
-    // Even omitted files must not be mutated after the verifier's snapshot.
-    files.forEach((file,index)=>{
-      if(artifactHash(file.path)!==attachmentSnapshots[index].digest) throw new Error('result_agent_numeric_artifact_changed');
-    });
-    for (const file of accepted) {
-      const safeName = file.filename.replace(/[\\`*_{}[\]<>|!#]/g, '\\$&').replace(/[\r\n]/g,' ');
-      markdown += `\n\n图表未经程序核验：${safeName}`;
-      if (!referenced(file)) markdown += `\n\n![未核验图表](${encodeURIComponent(file.filename)})`;
-    }
-    if(discardedFiles.some(file=>!omittedImages.includes(file)))markdown += '\n\n所请求的自由附件尚未接入程序核验，未交付；已保留可核验的正文及表格。原样 Excel 可使用现有服务端导出路径。';
-    const combined = [...accepted, ...generated];
-    if (new Set(combined.map(file=>file.filename)).size !== combined.length) throw new Error('result_agent_numeric_artifact_invalid');
-    if (combined.length > 6 || combined.reduce((n, file) => n + fstatFileSize(file.path), 0) > 16*1024*1024) throw new Error('result_agent_numeric_artifact_capacity');
-    if (markdown.length > 50000) throw new Error('result_agent_numeric_artifact_capacity');
-    const certificationStatus = accepted.length || discardedFiles.some(file=>!omittedImages.includes(file)) ? 'partial' : result.status;
-    const seal = sealQuantitativeResult(markdown, combined, source, certificationStatus);
-    for (let index = 0; index < accepted.length; index++) {
-      const originalIndex = files.indexOf(accepted[index]);
-      if (seal.files[index].digest !== attachmentSnapshots[originalIndex].digest) throw new Error('result_agent_numeric_artifact_changed');
-    }
-    return { markdown, files: combined, discardedFiles, quantitativeSeal: seal,
-      audit: { numericStatus: certificationStatus, numericFacts: result.fact_count, numericTables: result.table_count,
-        numericSourceAudit: safeNumericSourceAudit(result.source_audit),
-        numericOmittedCount: result.omitted_count ?? 0,
-        numericCharts: generated.length, numericUnverifiedFiles: accepted.length, numericOmittedImages: omittedImages.length, ...syntaxAudit, numericDrafts } };
-  } catch (error) {
-    for (const file of generated) try { rmSync(file.path); } catch {}
-    throw error;
-  }
-}
-function fstatFileSize(path) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { return fstatSync(fd).size; } finally { closeSync(fd); }
+  if (files.some(file => file.type === 'chart')) markdown += '\n\n图表未经程序核验。';
+  if (markdown.length > 50000) throw new Error('result_agent_numeric_artifact_capacity');
+  const seal = sealQuantitativeResult(markdown, files, source, result.status);
+  files.forEach((file, index) => {
+    if (seal.files[index].digest !== snapshots[index].digest) throw new Error('result_agent_numeric_artifact_changed');
+  });
+  return { markdown, files, quantitativeSeal: seal,
+    audit: { numericStatus: result.status, numericOmittedCount: result.omitted_count,
+      numericSourceAudit: safeNumericSourceAudit(result.source_audit),
+      numericExecutionCommands: executionSources.commandCount || 0, numericExecutionFiles: executionSources.fileCount || 0,
+      numericDrafts: safeNumericDrafts([{ stage: draftStage, format: 'markdown', status: result.status, reasons: result.errors }]) } };
 }
 
 export function appendQuantitativeStorageNotice(authored) {

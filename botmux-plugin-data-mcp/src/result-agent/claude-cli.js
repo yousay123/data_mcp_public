@@ -43,7 +43,7 @@ export function claudeLaunch({ binary, env, root, inputPath, readonlyRoots, port
 
 /** Only protocol/lifecycle handling differs; input, analysis instructions,
  * immutable output snapshots and delivery remain in the shared native task. */
-export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail, complete, maxBytes, countBytes }) {
+export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail, complete, executionSources, maxBytes, countBytes }) {
   let initialized = false, terminal = false;
   const tools = new Map();
   const lines = createInterface({ input: child.stdout });
@@ -68,15 +68,27 @@ export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail
         for (const block of event.message?.content ?? []) if (block.type === 'tool_use') {
           if (!BUILTIN_TOOLS.includes(block.name) && block.name !== 'mcp__protected__lark_cli') throw new Error();
           const type = block.name === 'Bash' ? 'commandExecution' : ['Write', 'Edit'].includes(block.name) ? 'fileChange' : 'mcpToolCall';
-          const item = { id: block.id, type, command: block.input?.command, cwd: process.cwd() };
+          const item = { id: block.id, type, command: block.input?.command, filePath: block.input?.file_path, cwd: process.cwd() };
           tools.set(block.id, item); timing.item('item/started', item);
+          if (type === 'commandExecution') executionSources?.start(block.id);
+          if (type === 'fileChange') executionSources?.fileChange(block.id, 'start', [item.filePath]);
           if (block.name === 'Read' && /\.(png|jpg|jpeg|gif|webp)$/i.test(block.input?.file_path ?? '')) timing.imageToolRequested(block.id);
         }
       }
       if (event.type === 'user' && event.message?.role === 'user') {
         for (const block of event.message.content ?? []) if (block.type === 'tool_result') {
           const item = tools.get(block.tool_use_id);
-          if (item) { timing.item('item/completed', { ...item, status: block.is_error ? 'failed' : 'completed' }); tools.delete(block.tool_use_id); }
+          if (item) {
+            if (event.session_id !== taskId) throw new Error();
+            if (item.type === 'commandExecution') {
+              // Generic tool-result prose may contain timing/exit metadata.
+              // Only the CLI's structured stdout field grants numeric evidence.
+              const output = typeof event.tool_use_result?.stdout === 'string' ? event.tool_use_result.stdout : undefined;
+              executionSources?.complete(block.tool_use_id, { success: !block.is_error, output, outputComplete: output !== undefined });
+            }
+            if (item.type === 'fileChange') executionSources?.fileChange(block.tool_use_id, 'complete', [item.filePath]);
+            timing.item('item/completed', { ...item, status: block.is_error ? 'failed' : 'completed' }); tools.delete(block.tool_use_id);
+          }
         }
       }
       if (event.type === 'result') {

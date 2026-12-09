@@ -22,7 +22,7 @@ export function createQuantitativeTaskRunner({ runTask, recoverTask, taskOptions
       if (!recoverTask || !modelFailures.has(error.message) || audit.hostToolEffectsPossible) throw error;
       try {
         checkTime();
-        const result = await recoverTask({ ...options, taskId: randomUUID(), numericRecovery: { candidate: '' } });
+        const result = await recoverTask({ ...options, taskId: randomUUID() });
         result.audit = combineAudit(error.resultAgentAudit, result.audit, false);
         result.audit.numericModelFailure = error.message;
         return result;

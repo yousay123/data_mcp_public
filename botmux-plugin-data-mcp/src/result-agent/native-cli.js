@@ -1,3 +1,5 @@
+import { createExecutionSources } from './execution-sources.js';
+import { snapshotExecutionFiles } from './execution-files.js';
 import { verifyQuantitativeCandidate } from './quantitative-verification.js';
 import { VERIFICATION_GUIDE } from './verification-guide.js';
 import { fileURLToPath } from 'node:url';
@@ -100,10 +102,10 @@ export async function runNativeQuantitativeFallback(options) {
   active.add(cancel);
   try {
     check();
-    if (!options.numericVerification || !options.numericRecovery || !/^[a-f0-9-]{36}$/.test(taskId)) throw fail('invalid_task');
+    if (!options.numericVerification || !/^[a-f0-9-]{36}$/.test(taskId)) throw fail('invalid_task');
     const source = Buffer.from(JSON.stringify({ manifest: envelope.manifest, rows: envelope.rows }));
     const outbound = privateDirectory(resolve(installationDirectory(pluginHome), 'outbound'));
-    result = await verifyQuantitativeCandidate({ candidate: options.numericRecovery.candidate, envelope, source, pluginHome,
+    result = await verifyQuantitativeCandidate({ candidate: '', envelope, source, pluginHome,
       files: [], outbound, taskId, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3',
       deadlineMs: config.deadlineMs, signal: controller.signal, partial: true, draftStage: 'fallback',
       trustedResourceUrls: options.trustedResourceUrls || [] });
@@ -152,6 +154,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
   const messageFd = lifetime.track(openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
   const outbound = privateDirectory(resolve(pluginHome, 'outbound'));
   const outboundFd = lifetime.track(openSync(outbound, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
+  const executionSources = options.numericVerification ? createExecutionSources({ snapshot: (previous, writtenPaths) => snapshotExecutionFiles({ temporaryFd, rootFd: messageFd, root, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs }, previous, writtenPaths) }) : undefined;
   const key = randomBytes(32).toString('base64url');
   const upstreamRequests = new Set();
   const providerFinishes = new Set();
@@ -408,6 +411,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       }, binding: () => ({ threadId: nativeThreadId, turnId: nativeTurnId }), check: () => { if (stopped) throw fail('stopped'); check(); }, deadlineMs: config.deadlineMs,
       observe: result => {
             if (result.exitCode === 0) {
+              executionSources?.observeOutput(result.stdout);
               let response; try { response = JSON.parse(result.stdout); } catch {}
               const visit = value => {
                 if (Array.isArray(value)) { value.forEach(visit); return; }
@@ -431,7 +435,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     if (cliKind === 'claude') {
       nativeThreadId = taskId; nativeTurnId = taskId;
       claudeProtocol = attachClaudeProtocol(child, { model: config.model, taskId, timing, audit, fail: failTurn,
-        complete: text => { finalText = text; succeedTurn(); }, maxBytes: MAX_REQUEST,
+        complete: text => { finalText = text; succeedTurn(); }, executionSources, maxBytes: MAX_REQUEST,
         countBytes: chunk => { totalReplyBytes += chunk.length; if (totalReplyBytes > MAX_REQUEST) { failTurn(fail('reply_too_large')); stop(); } } });
     } else {
     const lines = createInterface({ input: child.stdout });
@@ -457,6 +461,19 @@ async function runNativeResultTaskImpl(options,lifetime) {
         send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'interactive_request_unavailable' } }); return;
       }
       timing.item(message.method, message.params?.item);
+      if (executionSources && message.params?.threadId === nativeThreadId && message.params?.turnId === nativeTurnId) {
+        const item = message.params.item;
+        if (item?.type === 'fileChange') {
+          if (message.method === 'item/started') executionSources.fileChange(item.id, 'start', item.changes?.map(change => change.path));
+          if (message.method === 'item/completed') executionSources.fileChange(item.id, 'complete', item.changes?.map(change => change.path));
+        }
+        if (item?.type === 'commandExecution') {
+          if (message.method === 'item/started') executionSources.start(item.id);
+          if (message.method === 'item/completed') executionSources.complete(item.id, {
+            success: item.status === 'completed' && item.exitCode === 0, output: item.aggregatedOutput });
+        }
+      }
+
       if (message.method === 'item/completed' && message.params?.item?.type === 'agentMessage') {
         finalText = message.params.item.text;
       }
@@ -492,10 +509,10 @@ async function runNativeResultTaskImpl(options,lifetime) {
       'Check requested outputs against the original task input within your ordinary local work. Reuse the same computed values across prose, tables and charts; check numeric scale and units when formatting abbreviated values as part of these same checks. Totals alone do not establish correct row keys, coverage or metric mappings. For charts, check the actual plotted data, source columns, units and axes against the request; handle nulls according to the source rather than silently filling them. For workbooks, read back the required cells and chart or image references; distinguish written formulas from recalculated results and chart structure from rendered appearance. Reuse these checks rather than adding a separate review workflow or new queries.',
       'After creating or changing a raster chart, use the ordinary view_image tool to inspect the final saved image, including whether the requested series and labels are distinguishable or obscured. A filename, legend count, file hash or successful image request does not establish visual correctness. If image viewing is unavailable or fails, report the visual-verification limitation and do not claim to have seen the image; do not repeatedly regenerate unchanged files to work around an unavailable capability.',
       'Only this task and explicitly granted runtime dependencies are available. No network, credentials, other tasks, new queries or package installation.',
-      ...(options.numericVerification ? ['Use tmp/ for scratch and outputs/ only for final custom images. The final candidate format is specified below.'] : ['Use tmp/ for scratch and outputs/ only for final user attachments. Final reply is user-facing Markdown. Existing Markdown Vega-Lite rendering and ordinary file attachments are available; choose based on the request.']),
-      ...(options.numericVerification ? ['Write the final quantitative candidate JSON described below to reply.md in the task root. The host verifies and renders it; do not repeat it in the final model response. Keep intermediate work in tmp/ and only final custom images in outputs/.'] : ['For a substantial message containing tables or chart data, generate the final user-facing Markdown as reply.md in the task root using your ordinary tools, reusing the same source values/computations as the files. The host will use that file as the exact message body, like send --content-file; it is not an attachment. Do not copy its contents again into your final model response; a short completion note is sufficient. If you do not create reply.md, your final response is used as the message body. Each file you deliberately place in outputs/ is selected for upload: raster images appear with the final message, and other files are attachments. Keep all intermediate data, scripts, chart JSON, verification details and preview reports in tmp/. Only requested final outputs belong in outputs/. For non-image attachments, refer to their filenames as text rather than local file links. To place an uploaded raster image within the message, use a Markdown image reference with its exact logical filename, for example ![Chart](chart.png); do not use its physical task path. Reference each image once at the intended position; unreferenced raster outputs are appended by the host.']),
+      'Use tmp/ for scratch and outputs/ only for final user attachments. Final reply is user-facing Markdown. Existing Markdown Vega-Lite rendering and ordinary file attachments are available; choose based on the request.',
+      'For a substantial message containing tables or chart data, generate the final user-facing Markdown as reply.md in the task root using your ordinary tools, reusing the same source values/computations as the files. The host will use that file as the exact message body, like send --content-file; it is not an attachment. Do not copy its contents again into your final model response; a short completion note is sufficient. If you do not create reply.md, your final response is used as the message body. Each file you deliberately place in outputs/ is selected for upload: raster images appear with the final message, and other files are attachments. Keep all intermediate data, scripts, chart JSON, verification details and preview reports in tmp/. Only requested final outputs belong in outputs/. For non-image attachments, refer to their filenames as text rather than local file links. To place an uploaded raster image within the message, use a Markdown image reference with its exact logical filename, for example ![Chart](chart.png); do not use its physical task path. Reference each image once at the intended position; unreferenced raster outputs are appended by the host.',
       'Present each comparison or trend once in the message: choose a native chart or an uploaded raster image, unless the user explicitly requests both. A chart embedded in a requested workbook is a separate file output and may coexist with the message chart. Choose grouping and layout from the question and compatible units; neither one chart per metric nor a fixed series count is required.',
-      ...(preview && !options.numericVerification ?[`Existing single-model renderer preview command (argv): ${JSON.stringify(preview)}. The shared renderer accepts a vega-lite fenced block containing inline JSON, not a file-path placeholder. Append --content-file reply.md to preview your generated final Markdown without sending anything. Save the preview JSON in tmp/ and inspect fits and diagnostics with ordinary tools, without dumping the whole card into the conversation. Check native chart presence only when you chose a native chart. For an uploaded raster image, verify the output file and its logical-filename reference instead; a Markdown-only preview has no uploaded image keys, so do not add a native chart merely to make that preview contain a chart; do not repeat a successful preview of unchanged content, and repeat only after a change or a concrete validation error; a table fallback is not a rendered chart. Use your normal tools to correct unsupported formatting or compute a different representation, then preview again. Do not export the preview or chart JSON as extra attachments. Keep the exact final content in reply.md; do not retranscribe it through the model response. If you only return a short message directly, return only the user-facing content.`]:[]),
+      ...(preview ?[`Existing single-model renderer preview command (argv): ${JSON.stringify(preview)}. The shared renderer accepts a vega-lite fenced block containing inline JSON, not a file-path placeholder. Append --content-file reply.md to preview your generated final Markdown without sending anything. Save the preview JSON in tmp/ and inspect fits and diagnostics with ordinary tools, without dumping the whole card into the conversation. Check native chart presence only when you chose a native chart. For an uploaded raster image, verify the output file and its logical-filename reference instead; a Markdown-only preview has no uploaded image keys, so do not add a native chart merely to make that preview contain a chart; do not repeat a successful preview of unchanged content, and repeat only after a change or a concrete validation error; a table fallback is not a rendered chart. Use your normal tools to correct unsupported formatting or compute a different representation, then preview again. Do not export the preview or chart JSON as extra attachments. Keep the exact final content in reply.md; do not retranscribe it through the model response. If you only return a short message directly, return only the user-facing content.`]:[]),
       `Python runtime: ${options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON')||'python3'}. Explicit read-only runtime assets: ${dependencyRoots||'[]'}.`,
       'Do not emit SQL, credentials or machine paths. Include actual user-resource links returned by the granted host tool when relevant. Do not claim completion for missing files, unconfirmed writes or partial data.',
       ...(options.executeHostTool ? ['The lark_cli tool (mcp__protected__lark_cli on Claude Code) reuses the ordinary installed Lark CLI under the host-bound resource identity and authorization. Use it for explicitly requested Lark resources, including creating and populating a Base. First consult its normal --help/skills documentation. Use the --as identity fixed by the trusted host instructions; do not choose or substitute an identity. Pass JSON values directly in argv. For a task-local file use an argument object {"file":"tmp/request.json"} or {"file":"outputs/report.xlsx"}; tool-only payloads belong in tmp/ and outputs/ remains final attachments; add "prefix":"@" for CLI flags that use @file syntax. The private executor snapshots only these task-owned files, never arbitrary host paths. No new external-network access or credentials are granted to your shell. Preserve precision when selecting field types. If the CLI reports missing permissions, report the affected operation and the exact scope names returned by the provider so the requester can authorize them; do not substitute another user or bot identity or claim the operation succeeded. Do not require permissions for operations the task does not need. If a write times out or its outcome is unknown, stop and report the partial/unknown outcome; do not repeat it.'] : []),
@@ -522,6 +539,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     for (const request of upstreamRequests) request.destroy();
     server.closeAllConnections(); server.close();
     try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    executionSources?.finish();
     // Fixed root reply.md is an optional content-file handoff. Snapshot through
     // the pre-opened directory FD before reading; never follow a model path.
     const endSnapshot = timing.snapshot();
@@ -543,7 +561,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       rmSync(path);
     }
     if (typeof finalText !== 'string' || (!options.numericVerification && !finalText.trim()) || finalText.length > MAX_TEXT) throw fail('invalid_reply');
-    const validationText=finalText.replace(/```(?:vega-lite|vegalite)[ \t]*\r?\n([\s\S]*?)\n```/gu,(block,body)=>{
+    const narrativeText=markdown=>markdown.replace(/```(?:vega-lite|vegalite)[ \t]*\r?\n([\s\S]*?)\n```/gu,(block,body)=>{
       let spec;try{spec=JSON.parse(body);}catch{return block;}
       if(spec&&typeof spec==='object'&&!Array.isArray(spec)&&typeof spec.$schema==='string'
         && /^https:\/\/vega\.github\.io\/schema\/vega-lite\/v[0-9]+(?:\.[0-9]+)*\.json$/u.test(spec.$schema)){
@@ -551,7 +569,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       }
       return block;
     });
-    if (!options.numericVerification) validateNarrative(validationText, [...resourceUrls]);
+    validateNarrative(narrativeText(finalText), [...resourceUrls]);
     const snapshots = allSnapshots.filter(file=>file.kind==='attachment');
     let files = snapshots.map(file => {
       const path = join(outbound, file.target);
@@ -565,19 +583,14 @@ async function runNativeResultTaskImpl(options,lifetime) {
       try {
         verified = await verifyQuantitativeCandidate({ candidate: finalText, envelope, source, files, outbound, taskId, pluginHome,
           python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs,
-          signal: verificationAbort.signal, draftStage: 'initial', syntaxRepairBudget: options.syntaxRepairBudget,
-          repairSyntax: !audit.hostToolEffectsPossible && options.repairQuantitativeSyntax ? async info => {
-            audit.modelRepairCount++;
-            return options.repairQuantitativeSyntax({...info,onRequest:()=>{audit.modelAttemptCount++;}});
-          } : undefined, trustedResourceUrls: [...resourceUrls], partial: true });
+          signal: verificationAbort.signal, draftStage: 'initial', executionSources: executionSources.read(), trustedResourceUrls: [...resourceUrls] });
       } catch (error) {
-        audit.numericStatus = 'failed'; audit.numericDrafts = error.numericDrafts || []; Object.assign(audit,error.numericSyntaxAudit); throw error;
+        audit.numericStatus = 'failed'; audit.numericDrafts = error.numericDrafts || []; throw error;
       }
-      for(const file of verified.discardedFiles)try{rmSync(file.path);}catch{}
       finalText = verified.markdown; files = verified.files; quantitativeSeal = verified.quantitativeSeal;
       for (const file of files) if (!staged.includes(file.path)) staged.push(file.path);
       Object.assign(audit, verified.audit);
-      validateNarrative(finalText, [...resourceUrls]);
+      validateNarrative(narrativeText(finalText), [...resourceUrls]);
     }
     const artifactTypes=new Set(['analysis',...files.map(file=>file.type)]);
     if(/```vega-lite\s/u.test(finalText))artifactTypes.add('chart');
