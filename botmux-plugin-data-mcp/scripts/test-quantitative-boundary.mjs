@@ -26,5 +26,11 @@ try {
  const safe=safeQuantitativeAudit({...value.audit,outputs:['PRIVATE_OUTPUT'],command:'PRIVATE_COMMAND',rows:[{secret:'PRIVATE_ROW'}],numericSourceAudit:{...value.audit.numericSourceAudit,text:'PRIVATE_TEXT'}});
  assert(!JSON.stringify(safe).includes('PRIVATE'));
  assert.equal(safe.numericExecutionCommands,1);assert.equal(safe.numericOmittedCount,1);
+ const projected=safeQuantitativeAudit({...value.audit,numericFileEvidenceSkipReasons:['failed_command','PRIVATE_SKIP_PATH','failed_command',123,{path:'PRIVATE_ROW'}]});
+ assert.deepEqual(projected.numericFileEvidenceSkipReasons,['failed_command']);assert(!JSON.stringify(projected).includes('PRIVATE'));
+ const skipped=await verifyQuantitativeCandidate({...opts,candidate:'错误 87654.32。结论保留。',executionSources:{outputs:[],incomplete:true,fileSkipReasons:['failed_command','PRIVATE_SKIP_PATH']}});
+ assert.equal(skipped.audit.numericOmittedCount,1);assert.deepEqual(skipped.audit.numericFileEvidenceSkipReasons,['failed_command']);
+ assert(!skipped.markdown.includes('failed_command'));assert(!skipped.markdown.includes('未能采集'));assert(skipped.markdown.includes('部分数字未能核验'));
+
  console.log('numeric boundary: existing app opt-in, actual output values, partial omissions, generic artifacts, seal, deadline/cancel and audit projection passed');
 }finally{rmSync(root,{recursive:true,force:true});}

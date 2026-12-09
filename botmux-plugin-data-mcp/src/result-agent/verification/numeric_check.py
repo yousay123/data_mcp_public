@@ -63,8 +63,6 @@ def verify(request):
     incomplete_source |= type(manifest.get('rows_before_limit_at_least')) is int and manifest['rows_before_limit_at_least'] > len(envelope['rows'])
     if incomplete_source:
         text += '\n\n结果不完整或完整性未确认，仅基于已返回行。'
-    if incomplete:
-        text += '\n\n部分执行输出未能采集，数字核验仅覆盖已取得的来源。'
     if sources.checked or unmatched:
         text += '\n\n' + NOTICE
     if unmatched:

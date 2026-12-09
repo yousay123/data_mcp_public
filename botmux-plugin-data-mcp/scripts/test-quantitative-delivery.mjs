@@ -1,3 +1,4 @@
+import { COMPUTED_VALUE_PRINT_INSTRUCTION } from '../src/result-agent/verification-guide.js';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -23,7 +24,7 @@ const server=createServer(async(req,res)=>{
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
  calls++;const request=JSON.parse(body);assert(request.prompt.includes('generate the final user-facing Markdown as reply.md'));
- assert(!request.prompt.includes('Write the final quantitative candidate JSON'));
+ assert(!request.prompt.includes('Write the final quantitative candidate JSON'));assert(request.prompt.includes(COMPUTED_VALUE_PRINT_INSTRUCTION),'actual CLI task must carry the computed-value printing instruction');
  let reply='合计 5.30。结论保留。';let executionScript=calculation+'print(total)\nprint(ratio)\nprint(total/len(r))\nimport statistics\nvalues=[Decimal(x["amount"]) for x in r]\nprint(statistics.pstdev(values))\nprint((values[1]-values[0])/values[0])';
  if(mode==='computed')reply='合计 5.30。日均 2.65。标准差 0.55。环比 52.38%。结论保留。';
  if(mode==='wrong')reply='合计 0.53。结论保留。';
@@ -32,10 +33,10 @@ const server=createServer(async(req,res)=>{
  if(mode==='percent_bad')reply='占比 0.3962%。结论保留。';
  if(mode==='percent_good')reply='占比 39.62%。结论保留。';
  if(mode==='table')reply='| 中文表头 |\n| --- |\n| 5.30 |\n| 87654.32 |\n\n结论保留。';
- if(mode==='file_only')executionScript=calculation+'Path("tmp/result.json").write_text(json.dumps({"total":str(total)}))\nprint("computed")';
+ if(['file_only','retry_file'].includes(mode))executionScript=calculation+'Path("tmp/result.json").write_text(json.dumps({"total":str(total)}))\nprint("computed")';
  if(mode==='qualitative'){executionScript=undefined;reply='可能与结算节奏有关。请核实口径。';}
  if(mode==='empty')reply='';
- res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:reply,executionScript,...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:reply,executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -54,19 +55,20 @@ async function run(name='deliver_query_result_for_user'){
  return (await done)[0];
 }
 try{
- for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','qualitative','empty','cli_crash']){
+ for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','qualitative','empty','cli_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
   if(mode==='cli_crash')assert(delivery.markdown.includes('错误编号'));
-  else if(['wrong','no_execution','foreign_execution','percent_bad'].includes(mode)){
+  else if(['wrong','no_execution','foreign_execution','percent_bad','retry_file'].includes(mode)){
    assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(delivery.markdown.includes('结论保留'));assert(!delivery.markdown.includes('错误编号'));
-   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution','retry_file'].includes(mode)?'5.30':'0.3962'));
   }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
   else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
   else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
   else if(mode==='empty'){assert(delivery.markdown.includes('分析未能完成'));assert(delivery.markdown.includes('2.10'));}
   else { assert(delivery.markdown.includes('5.30'),mode);if(mode==='computed')for(const token of ['2.65','0.55','52.38%'])assert(delivery.markdown.includes(token),token); }
+  assert(!delivery.markdown.includes('未能采集'));assert(!delivery.markdown.includes('failed_command'));
   assert.equal(queryCalls-before,1);assert.equal(calls,1,'no syntax/content rewrite or additional model round');
  }
  mode='good';const before=queryCalls;const continued=await run('continue_query_result_for_user');
@@ -75,6 +77,9 @@ try{
  const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));
  const traces=raw.trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean);
  assert(traces.some(e=>e.numericExecutionCommands>0));assert(traces.some(e=>e.numericExecutionFiles>0));assert(traces.some(e=>e.numericOmittedCount>0));
+ const failedFileTraces=traces.filter(e=>e.numericFileEvidenceSkipReasons?.includes('failed_command'));
+ assert(failedFileTraces.some(e=>e.numericOmittedCount>0),'skip reasons persist with total omitted count');
+ assert(failedFileTraces.some(e=>e.numericOmittedCount===0),'successful printed results survive earlier failed commands');
  assert(traces.filter(e=>e.numericSourceAudit).every(e=>e.numericSourceAudit.kinds.every(kind=>['source','execution'].includes(kind))));
  console.log('numeric MCP: actual Python stdout/file provenance, partial body/table/percent checks, one draft/query, protected receipt and persistent audit isolation passed');
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

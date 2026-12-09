@@ -1,4 +1,4 @@
-import { safeNumericDrafts, safeNumericSourceAudit } from './quantitative-audit.js';
+import { safeNumericDrafts, safeNumericSourceAudit, safeFileEvidenceSkipReasons } from './quantitative-audit.js';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants, closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
@@ -85,6 +85,7 @@ export async function verifyQuantitativeCandidate({ candidate, envelope, source,
   });
   return { markdown, files, quantitativeSeal: seal,
     audit: { numericStatus: result.status, numericOmittedCount: result.omitted_count,
+      numericFileEvidenceSkipReasons: safeFileEvidenceSkipReasons(executionSources.fileSkipReasons),
       numericSourceAudit: safeNumericSourceAudit(result.source_audit),
       numericExecutionCommands: executionSources.commandCount || 0, numericExecutionFiles: executionSources.fileCount || 0,
       numericDrafts: safeNumericDrafts([{ stage: draftStage, format: 'markdown', status: result.status, reasons: result.errors }]) } };

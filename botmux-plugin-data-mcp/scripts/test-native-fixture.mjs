@@ -16,6 +16,12 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
   let answer={markdown:'Purely synthetic native result.'};
   if(${JSON.stringify(controllerUrl||'')}){const response=await fetch(${JSON.stringify(controllerUrl||'')},{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(request)});if(!response.ok)throw Error('synthetic_failure');answer=await response.json();}
   if(answer.fail){process.stdout.write(JSON.stringify({method:'turn/completed',params:{turn:{status:'failed'}}})+'\\n');return;}
+  if(answer.failedExecutionFirst){
+   const id='synthetic-failed-execution';const params={threadId:'synthetic-native-thread',turnId:'synthetic-native-turn'};
+   process.stdout.write(JSON.stringify({method:'item/started',params:{...params,item:{id,type:'commandExecution',command:'python synthetic failing script'}}})+'\\n');
+   const failed=require('child_process').spawnSync('python3',['-c','raise SystemExit(1)'],{encoding:'utf8'});
+   process.stdout.write(JSON.stringify({method:'item/completed',params:{...params,item:{id,type:'commandExecution',status:'failed',exitCode:failed.status,aggregatedOutput:failed.stdout}}})+'\\n');
+  }
   if(typeof answer.executionScript==='string'){
    const id='synthetic-execution';const params={threadId:'synthetic-native-thread',turnId:answer.executionTurnId||'synthetic-native-turn'};
    process.stdout.write(JSON.stringify({method:'item/started',params:{...params,item:{id,type:'commandExecution',command:'python synthetic script'}}})+'\\n');

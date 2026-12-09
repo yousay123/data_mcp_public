@@ -78,7 +78,8 @@ class NumericExecutionCheck(unittest.TestCase):
     def test_incomplete_capture_disclosed_no_source_values_in_audit(self):
         result=check('来源 2.14 元。',execution_incomplete=True)
         self.assertEqual(result['status'],'partial')
-        self.assertIn('未能采集',result['markdown'])
+        self.assertNotIn('未能采集',result['markdown'])
+        self.assertTrue(any(e['code']=='execution_evidence_incomplete' for e in result['errors']))
         self.assertEqual(set(result['source_audit']),{'kinds','count','hash'})
         self.assertNotIn('2.14',json.dumps(result['source_audit']))
 

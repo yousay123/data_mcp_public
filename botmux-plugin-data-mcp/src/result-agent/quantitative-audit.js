@@ -2,6 +2,10 @@
 const statuses = new Set(['verified', 'partial', 'failed', 'not_applicable']);
 const kinds = new Set(['candidate', 'narrative', 'model']);
 const codes = new Set(['unbound_quantitative_text', 'execution_evidence_incomplete', 'no_deliverable_content', 'model_request_failed', 'model_request_timeout', 'overall_timeout', 'cancelled', 'parent_disconnected', 'inference_failed', 'verifier_failed', 'output_rejected', 'authentication_failed']);
+const fileEvidenceSkipReasons = new Set(['failed_command', 'unfinished_command', 'unfinished_edit', 'unknown_edit_target', 'snapshot_unavailable', 'snapshot_incomplete', 'evidence_capacity']);
+export function safeFileEvidenceSkipReasons(value) {
+  return Array.isArray(value) ? [...new Set(value.filter(code => fileEvidenceSkipReasons.has(code)))].sort().slice(0, fileEvidenceSkipReasons.size) : [];
+}
 export function safeNumericSourceAudit(value) {
   if (!Array.isArray(value?.kinds) || !Number.isSafeInteger(value.count) || value.count < 0
     || typeof value.hash !== 'string' || !/^[a-f0-9]{64}$/.test(value.hash)) return undefined;
@@ -29,6 +33,7 @@ export function safeQuantitativeAudit(value) {
   if (!statuses.has(value?.numericStatus)) return {};
   const numericSourceAudit = safeNumericSourceAudit(value.numericSourceAudit);
   return { numericStatus: value.numericStatus,
+    numericFileEvidenceSkipReasons: safeFileEvidenceSkipReasons(value.numericFileEvidenceSkipReasons),
     ...(numericSourceAudit ? { numericSourceAudit } : {}),
     ...Object.fromEntries(['numericExecutionCommands', 'numericExecutionFiles', 'numericOmittedCount']
       .filter(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000).map(key => [key, value[key]])),

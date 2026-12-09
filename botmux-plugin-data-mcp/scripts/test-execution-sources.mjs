@@ -25,13 +25,13 @@ try {
  sources.start('late');sources.complete('late',{success:true,output:'65432.10'});assert(!sources.read().outputs.includes('65432.10'));
  const failed=createExecutionSources({snapshot});failed.start('A');failed.start('B');writeFileSync(join(temporary,'half.txt'),'54321.09');
  failed.complete('A',{success:true,output:'1.23'});failed.complete('B',{success:false,output:'54321.09'});failed.finish();
- assert.deepEqual(failed.read().outputs,['1.23']);assert.equal(failed.read().fileCount,0);assert(failed.read().incomplete);
+ assert.deepEqual(failed.read().outputs,['1.23']);assert.equal(failed.read().fileCount,0);assert(failed.read().incomplete);assert(failed.read().fileSkipReasons.includes('failed_command'));
  const safe=createExecutionSources({snapshot});writeFileSync(join(temporary,'script.py'),'print(43210.98)');
  const outside=join(root,'outside.txt');writeFileSync(outside,'SYNTHETIC_OUTSIDE_FILE');symlinkSync(outside,join(temporary,'escape.json'));
  safe.start('safe');safe.complete('safe',{success:true,output:'independent'});safe.finish();
  assert(!safe.read().outputs.some(text=>text.includes('43210.98')||text.includes('SYNTHETIC_OUTSIDE_FILE')));assert(safe.read().incomplete);
  const bounded=createExecutionSources({snapshot,maxBytes:4});bounded.start('x');writeFileSync(join(temporary,'budget.txt'),'12345');bounded.complete('x',{success:true,output:''});bounded.finish();
- assert.equal(bounded.read().fileCount,0,'file count excludes evidence discarded by capacity');assert(bounded.read().incomplete);
- const pending=createExecutionSources();pending.start('pending');pending.finish();assert(pending.read().incomplete);
+ assert.equal(bounded.read().fileCount,0,'file count excludes evidence discarded by capacity');assert(bounded.read().incomplete);assert(bounded.read().fileSkipReasons.includes('evidence_capacity'));
+ const pending=createExecutionSources();pending.start('pending');pending.finish();assert(pending.read().incomplete);assert(pending.read().fileSkipReasons.includes('unfinished_command'));
  console.log('execution evidence: final frozen files, real Python stdout, direct-write exclusion, pairing, failures/unfinished, replay, symlinks and capacity accounting passed');
 }finally{closeSync(a);closeSync(b);closeSync(c);rmSync(root,{recursive:true,force:true});}
