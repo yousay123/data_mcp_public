@@ -21,6 +21,26 @@ MAX_TEXT = 50000
 MAX_CELLS = 50000
 NUMERIC_NOTICE = '数字轻检查只核对数值来源或程序计算，不证明用法正确'
 OMISSION_NOTICE = '部分数字未能核验，已省略'
+AUDIT_OPERATIONS = frozenset('source filter select aggregate sort limit and or eq ne gt ge lt le is_null not_null sum count count_distinct min max mean stddev range argmin argmax value add subtract multiply divide percent field weekday literal'.split())
+
+
+def definition_operations(definition):
+    """Inspect expression structure only; never inspect literals or format data."""
+    pending = [definition.get(key) for key in ('expression', 'input')] if isinstance(definition, dict) else []
+    operations = set()
+    while pending:
+        node = pending.pop()
+        if not isinstance(node, dict):
+            continue
+        if 'op' in node:
+            op = node['op']
+            operations.add(op if isinstance(op, str) and op in AUDIT_OPERATIONS else 'unknown')
+        pending.extend(node.get(key) for key in ('input', 'left', 'right', 'condition'))
+        if isinstance(node.get('conditions'), list):
+            pending.extend(node['conditions'])
+        if isinstance(node.get('columns'), dict):
+            pending.extend(node['columns'].values())
+    return sorted(operations)
 
 
 def source_audit(kinds, entries):
@@ -674,7 +694,8 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
                         scopes[(kind,key)] = (table.scope,)
                 if kind in ('table', 'chart'): numeric_sources.add(table.rows)
             except (Invalid, KeyError, TypeError, ValueError, decimal.DecimalException, OverflowError):
-                errors.append({'kind': kind, 'id': key, 'code': 'unsupported_or_invalid_definition'})
+                errors.append({'kind': kind, 'id': key, 'code': 'unsupported_or_invalid_definition',
+                               'operations': definition_operations(definition)})
     # The program owns explicit format scales and percent signs. Consume only
     # an adjacent duplicate scale, keeping the model's ordinary noun (元/笔).
     text = re.sub(r'(\{\{fact:([a-zA-Z][a-zA-Z0-9_]{0,63})\}\})[ \t]*([%％万亿KM]+)',
@@ -696,7 +717,7 @@ def evaluate_candidate(envelope, candidate, partial=False, resource_urls=()):
     if unsafe(text): errors.append({'kind': 'narrative', 'code': 'unsafe_narrative'})
     for match in REFERENCE.finditer(text):
         if (match[1], match[2]) not in values:
-            errors.append({'kind': 'narrative', 'code': 'missing_reference',
+            errors.append({'kind': 'narrative', 'code': 'missing_reference', 'referenceKind': match[1],
                            **({'id': match[2]} if match[1] == 'fact' and re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_]{0,63}', match[2]) else {})})
     if errors and not partial:
         return {'status': 'repair', 'errors': errors, 'policy': POLICY}

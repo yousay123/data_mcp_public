@@ -73,7 +73,7 @@ try {
  const fallback=await verifyQuantitativeCandidate({...args,candidate:'{}',partial:true,draftStage:'repair'});
  assert.equal(fallback.quantitativeSeal.status,'partial');assert(fallback.markdown.includes('分析部分未能通过核验'));
  assert(fallback.markdown.includes('0.10'));assert(fallback.markdown.includes('0.20'));assertQuantitativeSeal(fallback);
- assert.deepEqual(fallback.audit.numericDrafts,[{stage:'repair',format:'json',status:'partial',reasons:[{kind:'candidate',code:'invalid_candidate'}]}]);
+ assert.deepEqual(fallback.audit.numericDrafts,[{stage:'repair',format:'json',status:'partial',reasonCount:1,reasons:[{kind:'candidate',code:'invalid_candidate'}]}]);
  const fenced=await verifyQuantitativeCandidate({...args,candidate:'```json\n'+JSON.stringify(base)+'\n```'});
  assert(fenced.markdown.includes('0.30'));assert.equal(fenced.audit.numericDrafts[0].format,'fenced_json');
  const prose=await verifyQuantitativeCandidate({...args,candidate:'请核实口径。999.99。',partial:true});

@@ -3,6 +3,7 @@ const statuses = new Set(['verified', 'partial', 'failed', 'not_applicable']);
 const kinds = new Set(['candidate', 'narrative', 'fact', 'table', 'chart', 'model']);
 const codes = new Set(['invalid_candidate', 'unbound_quantitative_text', 'missing_reference',
   'unsafe_narrative', 'presentation_capacity', 'unsupported_or_invalid_definition', 'chart_render_unavailable', 'no_deliverable_content', 'model_request_failed', 'model_request_timeout', 'overall_timeout', 'cancelled', 'parent_disconnected', 'inference_failed', 'verifier_failed', 'output_rejected', 'authentication_failed']);
+const operations = new Set('source filter select aggregate sort limit and or eq ne gt ge lt le is_null not_null sum count count_distinct min max mean stddev range argmin argmax value add subtract multiply divide percent field weekday literal unknown'.split(' '));
 export function safeNumericSourceAudit(value) {
   if (!Array.isArray(value?.kinds) || !Number.isSafeInteger(value.count) || value.count < 0
     || typeof value.hash !== 'string' || !/^[a-f0-9]{64}$/.test(value.hash)) return undefined;
@@ -15,9 +16,19 @@ export function safeNumericDrafts(value) {
     if (!entry || !['initial', 'repair', 'syntax', 'fallback', 'finalize'].includes(entry.stage)
       || !['json', 'fenced_json', 'markdown', 'invalid_json', 'unavailable'].includes(entry.format)
       || !['repair', ...statuses].includes(entry.status)) return [];
-    const reasons = Array.isArray(entry.reasons) ? entry.reasons.slice(0, 16).flatMap(reason =>
-      reason && kinds.has(reason.kind) && codes.has(reason.code) ? [{ kind: reason.kind, code: reason.code }] : []) : [];
-    return [{ stage: entry.stage, format: entry.format, status: entry.status, reasons }];
+    const reasons = Array.isArray(entry.reasons) ? entry.reasons.flatMap(reason => {
+      if (!reason || !kinds.has(reason.kind) || !codes.has(reason.code)) return [];
+      return [{ kind: reason.kind, code: reason.code,
+        ...(reason.code === 'unsupported_or_invalid_definition' && Array.isArray(reason.operations)
+          ? { operations: [...new Set(reason.operations.filter(op => operations.has(op)))].sort().slice(0, operations.size) } : {}),
+        ...(reason.code === 'missing_reference' && ['fact', 'table', 'chart'].includes(reason.referenceKind)
+          ? { referenceKind: reason.referenceKind } : {}) }];
+    }) : [];
+    // Preserve the full safe count when another boundary projects an already
+    // truncated draft; detailed reasons remain bounded independently.
+    const reasonCount = Math.min(50000, Math.max(reasons.length,
+      Number.isSafeInteger(entry.reasonCount) && entry.reasonCount >= 0 && entry.reasonCount <= 50000 ? entry.reasonCount : 0));
+    return [{ stage: entry.stage, format: entry.format, status: entry.status, reasonCount, reasons: reasons.slice(0, 64) }];
   });
 }
 export function safeQuantitativeAudit(value) {
