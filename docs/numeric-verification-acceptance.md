@@ -40,7 +40,7 @@ FACT 的 multiply、divide、percent 允许直接右操作数是值为整数的 
 
 ## 分组说明与私有诊断
 
-分组指标优先使用 aggregate/group_by 的程序表格；占比可在具备所需操作数的派生列计算，或用带分组筛选的分子与总体分母分别声明 percent。正文描述单个分组时，事实计算须带对应筛选与范围，不把总体数值贴到单个分组。这里只增加通用说明，不增加核验规则。
+正文里的数字说的是哪部分数据，计算里就要筛到那部分；按维度拆分的指标优先用分组表格。
 
 unsupported_or_invalid_definition 的原始定义写入插件数据目录下 active-results-v1/numeric-rejections 的本机私有文件；只含 taskId、kind、definition，不附候选正文或查询数据行。定义 JSON 原文保留数值 token 与转义；文件 600、目录 700，不进入审计、回执、附件或 Git。单定义最多 16 KiB、单任务文件最多 64 KiB；超限定义跳过，不截成不完整 JSON。
 
