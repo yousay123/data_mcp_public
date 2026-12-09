@@ -13,7 +13,7 @@ import { quantitativeTestPython } from './quantitative-test-python.mjs';
 assert.equal(process.env.BOTMUX_FENCED_RUN,'1');
 const root=mkdtempSync(join(tmpdir(),'single-numeric-outcomes-'));
 // Small independent decimal/identifier fixture, not copied from any query.
-const envelope={manifest:{columns:[{name:'key',type:'String'},{name:'amount',type:'Decimal(18,2)'}]},rows:[{key:'0009',amount:'1.25'},{key:'0011',amount:'2.50'}]};
+const envelope={manifest:{columns:[{name:'key',type:'String'},{name:'synthetic_metric',type:'Decimal(18,2)'}]},rows:[{key:'0009',synthetic_metric:'1.25'},{key:'0011',synthetic_metric:'2.50'}]};
 const source=Buffer.from(JSON.stringify(envelope));
 const runtimeConfig={value:k=>k==='DATA_MCP_RESULT_CLI_PYTHON'?quantitativeTestPython():undefined};
 const combine=(a,b)=>({...a,...b,...combineQuantitativeAudit(a,b)});
@@ -53,7 +53,7 @@ async function scenario(mode,extra={}){
  }else{assert(error);assert(userFailureMarkdown({error_code:error.message}).length);}
  if(mode==='bad')assert(event.numeric_verification.numericDrafts[0].reasons.some(r=>r.code==='unbound_quantitative_text'));
  if(mode==='invalid')assert(event.numeric_verification.numericDrafts[0].reasons.some(r=>r.code==='no_deliverable_content'));
- assert(!JSON.stringify(event.numeric_verification).includes('999'));assert(!JSON.stringify(event).includes('amount'));
+ assert(!JSON.stringify(event.numeric_verification).includes('999'));assert(!JSON.stringify(event).includes('synthetic_metric'));
 }
 try{
  for(const mode of modes)await scenario(mode);

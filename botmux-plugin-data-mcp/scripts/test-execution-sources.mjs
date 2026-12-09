@@ -25,7 +25,17 @@ try {
  sources.start('late');sources.complete('late',{success:true,output:'65432.10'});assert(!sources.read().outputs.includes('65432.10'));
  const failed=createExecutionSources({snapshot});failed.start('A');failed.start('B');writeFileSync(join(temporary,'half.txt'),'54321.09');
  failed.complete('A',{success:true,output:'1.23'});failed.complete('B',{success:false,output:'54321.09'});failed.finish();
- assert.deepEqual(failed.read().outputs,['1.23']);assert.equal(failed.read().fileCount,0);assert(failed.read().incomplete);assert(failed.read().fileSkipReasons.includes('failed_command'));
+ assert(failed.read().outputs.includes('1.23'));assert(failed.read().outputs.includes('54321.09'));assert.equal(failed.read().fileCount,1);assert.equal(failed.read().incomplete,false);assert(failed.read().fileSkipReasons.includes('failed_command'));
+ const failedOnly=createExecutionSources({snapshot});failedOnly.start('failed-only');writeFileSync(join(temporary,'failed-only.txt'),'43210.87');
+ failedOnly.complete('failed-only',{success:false,output:'FAILED_STDOUT_CANARY'});failedOnly.finish();
+ assert(failedOnly.read().outputs.includes('43210.87'));assert(!failedOnly.read().outputs.includes('FAILED_STDOUT_CANARY'));assert.equal(failedOnly.read().commandCount,0);
+ for(const blocker of ['pending','editing','unknown']){
+  const blocked=createExecutionSources({snapshot});blocked.start('done');writeFileSync(join(temporary,'blocked-'+blocker+'.txt'),'32109.76');blocked.complete('done',{success:true,output:'ok'});
+  if(blocker==='pending')blocked.start('still-running');
+  else if(blocker==='editing')blocked.fileChange('edit','start',['tmp/blocked-editing.txt']);
+  else blocked.fileChange('unknown','complete',[]);
+  blocked.finish();assert.equal(blocked.read().fileCount,0);assert(blocked.read().incomplete);
+ }
  const safe=createExecutionSources({snapshot});writeFileSync(join(temporary,'script.py'),'print(43210.98)');
  const outside=join(root,'outside.txt');writeFileSync(outside,'SYNTHETIC_OUTSIDE_FILE');symlinkSync(outside,join(temporary,'escape.json'));
  safe.start('safe');safe.complete('safe',{success:true,output:'independent'});safe.finish();

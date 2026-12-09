@@ -60,9 +60,9 @@ try{
   const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
   if(mode==='cli_crash')assert(delivery.markdown.includes('错误编号'));
-  else if(['wrong','no_execution','foreign_execution','percent_bad','retry_file'].includes(mode)){
+  else if(['wrong','no_execution','foreign_execution','percent_bad'].includes(mode)){
    assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(delivery.markdown.includes('结论保留'));assert(!delivery.markdown.includes('错误编号'));
-   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution','retry_file'].includes(mode)?'5.30':'0.3962'));
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
   }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
   else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
   else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
@@ -78,8 +78,12 @@ try{
  const traces=raw.trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean);
  assert(traces.some(e=>e.numericExecutionCommands>0));assert(traces.some(e=>e.numericExecutionFiles>0));assert(traces.some(e=>e.numericOmittedCount>0));
  const failedFileTraces=traces.filter(e=>e.numericFileEvidenceSkipReasons?.includes('failed_command'));
- assert(failedFileTraces.some(e=>e.numericOmittedCount>0),'skip reasons persist with total omitted count');
+ assert(failedFileTraces.some(e=>e.numericExecutionFiles>0 && e.numericOmittedCount===0),'successful retry file results survive failed commands');
  assert(failedFileTraces.some(e=>e.numericOmittedCount===0),'successful printed results survive earlier failed commands');
+ assert(traces.some(e=>e.numericOmittedTypes?.percentage>0));assert(traces.some(e=>e.numericOmittedTypes?.other>0));
+ assert(traces.filter(e=>e.numericOmittedTypes).every(e=>Object.keys(e.numericOmittedTypes).sort().join(',')==='amount,count,other,percentage'
+  && Object.values(e.numericOmittedTypes).every(n=>Number.isSafeInteger(n)&&n>=0)
+  && Object.values(e.numericOmittedTypes).reduce((a,b)=>a+b,0)===(e.numericOmittedCount??0)));
  assert(traces.filter(e=>e.numericSourceAudit).every(e=>e.numericSourceAudit.kinds.every(kind=>['source','execution'].includes(kind))));
  console.log('numeric MCP: actual Python stdout/file provenance, partial body/table/percent checks, one draft/query, protected receipt and persistent audit isolation passed');
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

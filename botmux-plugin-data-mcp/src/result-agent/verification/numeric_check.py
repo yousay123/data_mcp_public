@@ -74,7 +74,7 @@ def verify(request):
     kinds = (['source'] if source_count else []) + (['execution'] if request.get('execution_outputs') else [])
     digest = hashlib.sha256('\n'.join(str(v) for v in sorted(sources.values)).encode()).hexdigest()
     return {'policy': POLICY, 'status': 'partial' if errors or incomplete_source else 'verified' if sources.checked else 'not_applicable',
-            'markdown': text, 'omitted_count': unmatched, 'errors': errors,
+            'markdown': text, 'omitted_count': unmatched, 'omitted_types': sources.omitted_types, 'errors': errors,
             'source_audit': {'kinds': kinds, 'count': len(sources.values), 'hash': digest}}
 
 
