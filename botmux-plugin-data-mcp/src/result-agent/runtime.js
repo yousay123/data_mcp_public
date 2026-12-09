@@ -1,4 +1,3 @@
-import { numericContentRepairPayload } from './numeric-content-repair.js';
 import { syntaxRepairPayload } from './json-syntax.js';
 import { combineQuantitativeAudit } from './quantitative-audit.js';
 import { createQuantitativeTaskRunner } from './quantitative-task.js';
@@ -10,7 +9,7 @@ import { analyzeChunks, chunkConfig } from './chunk-analysis.js';
 import { checkResultRequirements } from './result-requirements.js';
 import { providerFailureDiagnostic } from './model-input.js';
 import { pinnedModelLookup, resolvePrivateModelAddress } from '../mcp/private-network.js';
-import { runNativeResultTask, runNativeQuantitativeFallback, UNREQUESTED_CHART_INSTRUCTION } from './native-cli.js';
+import { runNativeResultTask, runNativeQuantitativeFallback } from './native-cli.js';
 import { combineNativeTiming } from './native-timing.js';
 import { createTokenBudgetMemo } from './token-budget-memo.js';
 const OUTPUTS=new Set(['analysis','excel','pdf','chart','document']);
@@ -468,8 +467,7 @@ export async function runInternalResultAgent(options) {
       nativeAudit.tokenBudgetStatus='checked';
       const recoverySource = options.numericVerification ? JSON.stringify(envelope) : undefined;
       const syntaxRepairBudget = {used:false};
-      const contentRepairBudget = {used:false};
-      const requestQuantitativeRepair = async (repairPayload, {signal,onRequest,deadlineMs=config.deadlineMs}) => {
+      const requestSyntaxRepair = async (repairPayload, {signal,onRequest,deadlineMs=config.deadlineMs}) => {
         const syntaxConfig={...config,deadlineMs:Math.min(config.deadlineMs,deadlineMs),signal,failOnHttpHeaders:true};
         try {
           requireTime(syntaxConfig);
@@ -483,7 +481,7 @@ export async function runInternalResultAgent(options) {
           payload.max_tokens=Math.min(config.maxTokens??Infinity,config.tokenCap??Infinity,limit-count-1024);
           requireTime(syntaxConfig); onRequest();
           // Exactly one inference request: no tools, retry, expansion or CLI
-          // restart, so a revision cannot replay a user-resource write.
+          // restart, so syntax repair cannot replay a user-resource write.
           const response=await postModelAttempt(syntaxConfig,JSON.stringify(payload),options.runtimeConfig,options.onTestExceptionUsed);
           return typeof response.message?.content==='string'?response.message.content:null;
         } catch(error) {
@@ -494,12 +492,10 @@ export async function runInternalResultAgent(options) {
         }
       };
       const repairQuantitativeSyntax = options.numericVerification ? info =>
-        requestQuantitativeRepair(syntaxRepairPayload(config.model,info),info) : undefined;
-      const repairQuantitativeContent = options.numericVerification ? info =>
-        requestQuantitativeRepair(numericContentRepairPayload(config.model,{...info,envelope,question:options.question,chartInstruction:outputs.includes('chart')?'':UNREQUESTED_CHART_INSTRUCTION}),info) : undefined;
+        requestSyntaxRepair(syntaxRepairPayload(config.model,info),info) : undefined;
       const run=createQuantitativeTaskRunner({ runTask:runNativeResultTask,
         recoverTask: options.numericVerification ? task => runNativeQuantitativeFallback({ ...task, envelope: JSON.parse(recoverySource) }) : undefined,
-        taskOptions:{...options,repairQuantitativeSyntax,syntaxRepairBudget,repairQuantitativeContent,contentRepairBudget,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
+        taskOptions:{...options,repairQuantitativeSyntax,syntaxRepairBudget,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
         checkTime:()=>requireTime(config), combineAudit:combinedModelTrace });
       let result;
       try{result=await run({});}
