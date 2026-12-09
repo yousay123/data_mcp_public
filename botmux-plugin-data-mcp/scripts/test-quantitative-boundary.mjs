@@ -32,5 +32,13 @@ try {
  assert.equal(skipped.audit.numericOmittedCount,1);assert.deepEqual(skipped.audit.numericFileEvidenceSkipReasons,['failed_command']);
  assert(!skipped.markdown.includes('failed_command'));assert(!skipped.markdown.includes('未能采集'));assert(skipped.markdown.includes('部分数字未能核验'));
 
+ const typed=await verifyQuantitativeCandidate({...opts,candidate:'金额 87654.32元。占比 65.43%。笔数 7654笔。其他 43.21。结论保留。'});
+ assert.deepEqual(typed.audit.numericOmittedTypes,{amount:1,percentage:1,count:1,other:1});
+ const typedSafe=safeQuantitativeAudit({...typed.audit,numericOmittedTypes:{amount:2,percentage:-1,count:NaN,other:'PRIVATE_RAW',PRIVATE_KEY:5}});
+ assert.deepEqual(typedSafe.numericOmittedTypes,{amount:2,percentage:0,count:0,other:0});assert(!JSON.stringify(typedSafe).includes('PRIVATE'));
+ for(const bad of [undefined,null,[],{amount:50001,percentage:Infinity,count:1.5,other:{raw:'PRIVATE'}}]){
+  const projected=safeQuantitativeAudit({...typed.audit,numericOmittedTypes:bad});
+  assert.deepEqual(projected.numericOmittedTypes,{amount:0,percentage:0,count:0,other:0});
+ }
  console.log('numeric boundary: existing app opt-in, actual output values, partial omissions, generic artifacts, seal, deadline/cancel and audit projection passed');
 }finally{rmSync(root,{recursive:true,force:true});}

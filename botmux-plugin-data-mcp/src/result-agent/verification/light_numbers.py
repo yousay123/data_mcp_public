@@ -23,33 +23,93 @@ OMISSION = '\ufdd0numeric_omission\ufdd1'
 
 
 def remove_omissions(text, preserved=()):
-    """Drop clauses containing unavailable numbers, never edit letters/units."""
+    """Drop unavailable sentences/list items; keep table-row behavior."""
     if OMISSION not in text: return text
     # Artifact references are separate display nodes, not numeric claims.
     if preserved:
         pattern = '(' + '|'.join(re.escape(node) for node in preserved) + ')'
         return ''.join(part if part in preserved else remove_omissions(part)
                        for part in re.split(pattern, text))
-    paragraphs = []
-    for paragraph in re.split(r'\n[ \t]*\n', text):
-        kept, start, depth = [], 0, 0
-        for at, char in enumerate(paragraph):
-            if char in '(（': depth += 1
-            elif char in ')）': depth = max(0, depth - 1)
-            # Keep a parenthesized phrase together, so dropping one clause
-            # cannot leave a dangling closing bracket in another clause.
-            if char == '\n' or (char in '，；、。' and not depth):
-                clause = paragraph[start:at + 1]
-                if OMISSION not in clause: kept.append(clause)
-                start = at + 1
-                if char == '\n': depth = 0
-        tail = paragraph[start:]
-        if OMISSION not in tail: kept.append(tail)
-        retained = ''.join(kept).rstrip()
-        if retained.endswith(('，', '；', '、')):
-            retained = retained[:-1] + ('。' if paragraph.rstrip().endswith('。') else '')
-        if retained.strip(): paragraphs.append(retained)
-    return '\n\n'.join(paragraphs)
+    lines = text.splitlines(keepends=True)
+    code_rows, fence = set(), None
+    for index, line in enumerate(lines):
+        if fence:
+            code_rows.add(index)
+            if re.fullmatch(r'[ \t]{0,3}' + re.escape(fence[0]) + '{' + str(len(fence)) + r',}[ \t]*\r?\n?', line): fence = None
+        else:
+            opening = re.match(r'^[ \t]{0,3}(`{3,}|~{3,})', line)
+            if opening:
+                fence = opening[1]
+                code_rows.add(index)
+    code_mask, offset = bytearray(len(text)), 0
+    for index, line in enumerate(lines):
+        if index in code_rows: code_mask[offset:offset + len(line)] = b'\x01' * len(line)
+        offset += len(line)
+    # Track original delimiter pairs across sentence cuts; a surviving half
+    # must not pair with an unrelated paragraph's otherwise valid bold span.
+    bold = []
+    def protect_bold(match):
+        if not match['bold'] or code_mask[match.start()]: return match[0]
+        marker = '\ufdd2' + chr(0x10000 + len(bold)) + '\ufdd3'
+        bold.append(marker)
+        return marker
+    text = re.sub(
+        r'(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)'
+        r'|(?P<bold>(?<![\\*])\*\*(?!\*))', protect_bold, text, flags=re.M)
+    lines, kept, at = text.splitlines(keepends=True), [], 0
+    table_rows = set()
+    for index, line in enumerate(lines):
+        cells = line.strip().strip('|').split('|')
+        if index not in code_rows and index and '|' in line and '|' in lines[index - 1] and all(re.fullmatch(r'\s*:?-{3,}:?\s*', cell) for cell in cells):
+            table_rows.update((index - 1, index))
+            following = index + 1
+            while following < len(lines) and '|' in lines[following] and lines[following].strip():
+                table_rows.add(following)
+                following += 1
+    while at < len(lines):
+        line = lines[at]
+        if at in code_rows:
+            # Keep fence/code formatting verbatim. Unmatched numbers still
+            # follow the existing source check; this is not an evidence bypass.
+            if OMISSION not in line: kept.append(line)
+            at += 1
+            continue
+        item = re.match(r'^(\s*)(?:[-+*]|[0-9]+[.)、])[ \t]+', line)
+        if item:
+            # A wrapped/nested list is one item through its indented continuation.
+            end, indent = at + 1, len(item[1])
+            while end < len(lines):
+                following = lines[end]
+                if not following.strip():
+                    # Blank lines belong only when followed by a continuation.
+                    next_line = end + 1
+                    while next_line < len(lines) and not lines[next_line].strip(): next_line += 1
+                    if next_line == len(lines) or len(lines[next_line]) - len(lines[next_line].lstrip(' \t')) <= indent: break
+                elif len(following) - len(following.lstrip(' \t')) <= indent:
+                    # CommonMark allows unindented lazy paragraph continuations.
+                    # A new block/list/table ends that item instead.
+                    if end in table_rows or re.match(r'^[ \t]*(?:#{1,6}[ \t]|>|`{3,}|~{3,}|(?:[-+*]|[0-9]+[.)、])[ \t]+|(?:[-*_][ \t]*){3,}$)', following.rstrip('\r\n')): break
+                end += 1
+            block = ''.join(lines[at:end])
+            if OMISSION not in block: kept.append(block)
+            at = end
+            continue
+        if at in table_rows:
+            if OMISSION not in line: kept.append(line)
+        else:
+            # Commas and enumeration commas are never sentence boundaries.
+            retained = ''.join(part for part in re.findall(r'[^。！？；\n]*[。！？；\n]|[^。！？；\n]+$', line)
+                               if OMISSION not in part)
+            if retained != line:
+                retained = re.sub(r'[，、,]+([ \t]*(?:\ufdd2[^\ufdd3]\ufdd3)?[ \t]*)(?=\r?\n|$)', r'\1', retained)
+            kept.append(retained)
+        at += 1
+    text = ''.join(kept)
+    for index in range(0, len(bold), 2):
+        pair = bold[index:index + 2]
+        replacement = '**' if len(pair) == 2 and all(marker in text for marker in pair) else ''
+        for marker in pair: text = text.replace(marker, replacement)
+    return text.strip()
 
 
 def numeric(value):
@@ -73,6 +133,7 @@ def rounded(value, places, scale):
 class NumericSources:
     def __init__(self, rows):
         self.values, self.ordered, self.checked = set(), None, 0
+        self.omitted_types = dict.fromkeys(('amount', 'percentage', 'count', 'other'), 0)
         self.add(rows)
 
     def add(self, value):
@@ -146,5 +207,11 @@ def replace_unmatched(text, sources, resources=()):
         sources.checked += 1
         if match['value'] is not None and sources.matches(match): return match[0]
         unmatched += 1
+        suffix = (match['suffix'] or '').strip()
+        if suffix in ('%', '％'): kind = 'percentage'
+        elif currency or suffix.endswith('元') or (suffix in ('万', '亿') and not re.match(r'[ \t]*[笔单人户]', text[match.end():])): kind = 'amount'
+        elif re.match(r'[ \t]*(?:笔|单)(?![A-Za-z])', text[match.end():]): kind = 'count'
+        else: kind = 'other'
+        sources.omitted_types[kind] += 1
         return OMISSION
     return NUMBER.sub(replace, text), unmatched

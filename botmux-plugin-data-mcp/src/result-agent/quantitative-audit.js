@@ -6,6 +6,10 @@ const fileEvidenceSkipReasons = new Set(['failed_command', 'unfinished_command',
 export function safeFileEvidenceSkipReasons(value) {
   return Array.isArray(value) ? [...new Set(value.filter(code => fileEvidenceSkipReasons.has(code)))].sort().slice(0, fileEvidenceSkipReasons.size) : [];
 }
+export function safeNumericOmittedTypes(value) {
+  return Object.fromEntries(['amount', 'percentage', 'count', 'other'].map(kind => [kind,
+    Number.isSafeInteger(value?.[kind]) && value[kind] >= 0 && value[kind] <= 50000 ? value[kind] : 0]));
+}
 export function safeNumericSourceAudit(value) {
   if (!Array.isArray(value?.kinds) || !Number.isSafeInteger(value.count) || value.count < 0
     || typeof value.hash !== 'string' || !/^[a-f0-9]{64}$/.test(value.hash)) return undefined;
@@ -33,6 +37,7 @@ export function safeQuantitativeAudit(value) {
   if (!statuses.has(value?.numericStatus)) return {};
   const numericSourceAudit = safeNumericSourceAudit(value.numericSourceAudit);
   return { numericStatus: value.numericStatus,
+    numericOmittedTypes: safeNumericOmittedTypes(value.numericOmittedTypes),
     numericFileEvidenceSkipReasons: safeFileEvidenceSkipReasons(value.numericFileEvidenceSkipReasons),
     ...(numericSourceAudit ? { numericSourceAudit } : {}),
     ...Object.fromEntries(['numericExecutionCommands', 'numericExecutionFiles', 'numericOmittedCount']

@@ -18,8 +18,9 @@ export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs
     complete(id, { success, output, outputComplete = true } = {}) {
       if (finalized || !pending.delete(id) || finished.has(id)) return;
       finished.add(id);
+      localCommands++;
       if (!success) { failed = true; return; }
-      commands++; localCommands++; incomplete ||= !outputComplete; collect(output);
+      commands++; incomplete ||= !outputComplete; collect(output);
     },
     fileChange(id, phase, paths) {
       if (finalized || typeof id !== 'string' || !id) return;
@@ -39,7 +40,10 @@ export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs
       if (pending.size) fileSkipReasons.add('unfinished_command');
       if (writes.size) fileSkipReasons.add('unfinished_edit');
       if (unknownWrites) fileSkipReasons.add('unknown_edit_target');
-      if (!baseline || failed || pending.size || writes.size || unknownWrites) { incomplete = true; return; }
+      if (!baseline || pending.size || writes.size || unknownWrites) { incomplete = true; return; }
+      // The CLI log cannot reliably attribute writes to individual commands.
+      // Use changed tmp text files after shutdown, including failed-command
+      // files; direct edit inodes and deliverables remain excluded by snapshot.
       if (!localCommands) return;
       try {
         const after = snapshot(baseline.hashes, [...writtenPaths]);

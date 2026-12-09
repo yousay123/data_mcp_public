@@ -101,6 +101,96 @@ class NumericExecutionCheck(unittest.TestCase):
         self.assertEqual(set(result['source_audit']),{'kinds','count','hash'})
         self.assertNotIn('2.14',json.dumps(result['source_audit']))
 
+    def test_whole_sentence_and_list_item_omission(self):
+        # Unsupported sentinel values come from independent digit patterns.
+        wrong = '87654.32'
+        for stop in '。！？；':
+            with self.subTest(stop=stop):
+                result = check(f'前半正常，错误 {wrong}、后半正常{stop}独立结论。')
+                self.assertNotIn('前半正常', result['markdown'])
+                self.assertNotIn('后半正常', result['markdown'])
+                self.assertIn('独立结论。', result['markdown'])
+        result = check(f'- 项目前句。错误 {wrong}。后句。\n  换行续句。\n- 独立项目。\n\n独立段落。')
+        self.assertNotIn('项目前句', result['markdown'])
+        self.assertNotIn('后句', result['markdown'])
+        self.assertNotIn('换行续句', result['markdown'])
+        self.assertIn('- 独立项目。', result['markdown'])
+        self.assertIn('独立段落。', result['markdown'])
+        for text in [f'**错误 {wrong}。保留结论**。', f'**保留结论。错误 {wrong}**。',
+                     f'错误 {wrong}。保留结论，', f'错误 {wrong}。保留结论、']:
+            with self.subTest(text=text):
+                body = check(text)['markdown'].split('\n\n数字轻检查')[0]
+                self.assertEqual(body.count('**') % 2, 0)
+                self.assertFalse(any(line.rstrip().endswith(('，', '、', ',')) for line in body.splitlines()))
+                self.assertIn('保留结论', body)
+
+    def test_bold_pairs_and_plain_vertical_bar_keep_independent_sentences(self):
+        lazy = check('- 错误 87654.32元。\n无缩进同项续句。\n- 独立乙。')
+        self.assertNotIn('同项续句', lazy['markdown'])
+        self.assertIn('- 独立乙。', lazy['markdown'])
+        result = check('**错误 87654.32元。保留甲**。\n\n**独立乙**。')
+        self.assertIn('保留甲。', result['markdown'])
+        self.assertIn('**独立乙**。', result['markdown'])
+        self.assertNotIn('保留甲**', result['markdown'])
+        result = check('保留甲 | 保留乙。错误 87654.32元。独立结论。')
+        self.assertIn('保留甲 | 保留乙。', result['markdown'])
+        self.assertIn('独立结论。', result['markdown'])
+        self.assertNotIn('错误', result['markdown'])
+
+    def test_code_literal_stars_do_not_pair_with_bold_and_bold_comma_tail_is_cleaned(self):
+        for code in ['`**`', '``**``', '```text\n**\n```', '~~~text\n**\n~~~']:
+            with self.subTest(code=code):
+                body = check(f'{code}\n\n**错误 87654.32元。保留甲**。\n\n**独立乙**。')['markdown']
+                self.assertIn(code, body)
+                self.assertIn('保留甲。', body)
+                self.assertIn('**独立乙**。', body)
+        body = check('错误 87654.32元。**保留甲，**')['markdown']
+        self.assertIn('**保留甲**', body)
+        self.assertNotIn('甲，', body)
+
+    def test_omitted_types_count_occurrences_not_sentences_or_values(self):
+        text = ('金额 87654.32元，费项 $76543.21。占比 64.32%。'
+                '合计 5432笔；订单 6543单。比值 43.21。来源 2.14元。')
+        result = check(text)
+        self.assertEqual(result['omitted_types'], dict(amount=2, percentage=1, count=2, other=1))
+        self.assertEqual(sum(result['omitted_types'].values()), result['omitted_count'])
+        self.assertEqual(check('独立结论。')['omitted_types'], dict(amount=0, percentage=0, count=0, other=0))
+        self.assertEqual(check('金额 123.45万。')['omitted_types']['amount'], 1)
+        self.assertEqual(check('金额 123.45万元。')['omitted_types']['amount'], 1)
+
+    def test_unchanged_fenced_code_and_prose_keep_trailing_commas(self):
+        for fence in ['```', '~~~', '````', '~~~~']:
+            for newline in ['\n', '\r\n']:
+                with self.subTest(fence=fence, newline=newline):
+                    code = newline.join([fence + 'python', 'x = [2,', '    4,', ']', '', '', '**', fence])
+                    text = f'原样保留行，\n\n{code}\n\n错误 87654.32元。保留结论，'
+                    result = check(text)
+                    self.assertIn(code, result['markdown'])
+                    self.assertIn('原样保留行，', result['markdown'])
+                    self.assertIn('保留结论', result['markdown'])
+                    self.assertNotIn('保留结论，', result['markdown'])
+                    self.assertEqual(result['omitted_count'], 1)
+        for fence in ['```', '~~~']:
+            code = f'{fence}text\n**\nx = [2,\n{fence + fence[0]}'
+            self.assertIn(code, check(f'错误 87654.32元。\n\n{code}')['markdown'])
+            unclosed = f'{fence}text\n**\nx = [2,'
+            self.assertIn(unclosed, check(f'错误 87654.32元。\n\n{unclosed}')['markdown'])
+        # Code formatting protection must not turn code into unchecked evidence.
+        result = check('```text\n87654.32\n```')
+        self.assertEqual(result['omitted_count'], 1)
+        self.assertNotIn('87654.32', result['markdown'])
+
+    def test_bare_money_scales_are_amount_unless_a_nonmoney_unit_follows(self):
+        for scale in ['万', '亿']:
+            for space in ['', ' ']:
+                with self.subTest(scale=scale, space=space):
+                    self.assertEqual(check(f'金额 123.45{scale}。')['omitted_types']['amount'], 1)
+                    for unit in ['笔', '单', '人', '户']:
+                        result = check(f'数量 123.45{scale}{space}{unit}。')
+                        self.assertEqual(result['omitted_types']['amount'], 0)
+                        self.assertEqual(result['omitted_types']['count' if unit in ['笔', '单'] else 'other'], 1)
+        self.assertEqual(check('数量 123.45K。')['omitted_types']['other'], 1)
+
     def test_free_chart_protocol_preserved_without_parsing_configuration(self):
         chart='```vega-lite\n{"width":765,"data":{"values":[{"x":1,"y":2}]}}\n```'
         result=check('结论。\n'+chart)
