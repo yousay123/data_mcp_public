@@ -14,6 +14,19 @@ const envelope={manifest:{columns:[{name:'a'}]},rows:[{a:'0.10'},{a:'0.20'}]};
 const base={schema_version:1,markdown:'结果如下。 {{fact:t}}',facts:{t:{expression:{op:'sum',column:'a',input:{op:'source'}}}}};
 const args={envelope,source:Buffer.from(JSON.stringify(envelope)),files:[],outbound:root,taskId:randomUUID(),python:quantitativeTestPython(),deadlineMs:Date.now()+30000};
 try {
+ // Independently chosen JSON precision boundaries. Preserve FACT operands
+ // without changing existing SCALAR/format ingress or the delivery seal.
+ const constantEnvelope={manifest:{columns:[{name:'score',type:'Decimal(18,2)'}]},rows:[{score:'1.00'}]};
+ for(const fenced of [false,true])for(const [token,expected]of [
+  ['7.0000000000000001',null],['9007199254740993','9,007,199,254,740,993.00'],['7.0','7.00']]){
+  const raw='{"schema_version":1,"markdown":"独立结论。数值 {{fact:x}}。","facts":{"x":{"expression":{"op":"multiply","left":{"op":"sum","input":{"op":"source"},"column":"score"},"right":'+token+'},"format":{"places":2.0}}}}';
+  const result=await verifyQuantitativeCandidate({...args,envelope:constantEnvelope,
+   source:Buffer.from(JSON.stringify(constantEnvelope)),candidate:fenced?'```json\n'+raw+'\n```':raw,partial:true});
+  assert.equal(result.audit.numericOmittedCount,expected===null?1:0,'JSON rounding must not bypass integer validation');
+  assert.equal(result.audit.numericStatus,expected===null?'partial':'verified');
+  if(expected!==null)assert(result.markdown.includes(expected),'integer constants must reach Decimal without JS rounding');
+  assertQuantitativeSeal(result);
+ }
  // Independent text labels and integer scores; no observed query/response data.
  const marker='SYNTH_PROVENANCE_CANARY';
  const provenanceEnvelope={manifest:{columns:[{name:'category',type:'String'},{name:'score',type:'Int64'}]},

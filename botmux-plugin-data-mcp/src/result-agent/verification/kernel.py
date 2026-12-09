@@ -30,6 +30,8 @@ def definition_operations(definition):
     operations = set()
     while pending:
         node = pending.pop()
+        if type(node) in (int, float, Decimal):
+            operations.add('literal')
         if not isinstance(node, dict):
             continue
         if 'op' in node:
@@ -465,7 +467,18 @@ class Engine:
         op = e.get('op')
         if op in ('add', 'subtract', 'multiply', 'divide', 'percent'):
             require(set(e) == {'op','left','right'})
-            return self.binary(op, self.fact(e['left'], context), self.fact(e['right'], context))
+            # The left branch always resolves through fact, so every accepted
+            # expression still reaches a data aggregate/value, never constants
+            # alone. Only a direct right numeric operand gets this exception.
+            left = self.fact(e['left'], context)
+            if type(e['right']) in (int, float, Decimal):
+                require(op in ('multiply', 'divide', 'percent'))
+                constant = number(e['right'])
+                require(constant == constant.to_integral_value())
+                right = Value(constant, plain(constant))
+            else:
+                right = self.fact(e['right'], context)
+            return self.binary(op, left, right)
         if op == 'aggregate':
             table = self.table(e)
             require(len(table.rows) == 1 and len(table.labels) == 1)
@@ -865,8 +878,34 @@ def inspect_images(attachments):
     return accepted
 
 
+def restore_fact_constants(candidate, original):
+    """Restore only FACT arithmetic operands lost by the JS syntax classifier.
+
+    Other candidate fields (including SCALAR, formatting and relations) retain
+    their existing ingress representation and validation rules.
+    """
+    facts = candidate.get('facts') if isinstance(candidate, dict) else None
+    originals = original.get('facts') if isinstance(original, dict) else None
+    if not isinstance(facts, dict) or not isinstance(originals, dict):
+        return
+    pending = [(definition.get('expression'), originals[key].get('expression'))
+               for key, definition in facts.items() if isinstance(definition, dict)
+               and isinstance(originals.get(key), dict)]
+    while pending:
+        expression, exact = pending.pop()
+        if not isinstance(expression, dict) or not isinstance(exact, dict):
+            continue
+        if expression.get('op') not in ('add', 'subtract', 'multiply', 'divide', 'percent'):
+            continue
+        if type(exact.get('right')) in (int, Decimal):
+            expression['right'] = exact['right']
+        pending.extend((expression.get(side), exact.get(side)) for side in ('left', 'right'))
+
+
 def main():
     request = json.load(sys.stdin, parse_float=number)
+    if 'candidate_json' in request:
+        restore_fact_constants(request['candidate'], json.loads(request['candidate_json'], parse_float=Decimal, parse_int=Decimal))
     result = evaluate(request['envelope'], request['candidate'], request.get('partial') is True, request.get('resource_urls',[]))
     if result['status'] in ('verified', 'partial', 'not_applicable'):
         from charts import render

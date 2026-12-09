@@ -100,7 +100,11 @@ async function verifyCandidate({ candidate, envelope, source, files, outbound, t
   const { parsed, format } = decoded;
   const attachments = attachmentSnapshots.map(snapshot => ({ data: snapshot.bytes.toString('base64') }));
   const localImages = files.map(file => encodeURIComponent(file.filename));
-  const request = JSON.stringify({ envelope, candidate: parsed, partial, attachments, resource_urls: [...trustedResourceUrls, ...localImages] });
+  const request = JSON.stringify({ envelope, candidate: parsed,
+    // Keep numeric tokens exact for Python Decimal; JS parsing only classifies
+    // syntax and must not round a fractional constant into an allowed integer.
+    ...(['json', 'fenced_json'].includes(format) ? { candidate_json: decoded.text } : {}),
+    partial, attachments, resource_urls: [...trustedResourceUrls, ...localImages] });
   const result = await new Promise((resolve, reject) => {
     // A fresh allowlisted env ignores task/user PYTHONPATH. Only shipped trusted code is imported;
     // charts.py is imported explicitly by kernel.py from its own directory.
