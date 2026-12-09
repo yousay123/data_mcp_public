@@ -807,6 +807,68 @@ class Kernel(unittest.TestCase):
         untouched='**正常结论**。\n\nMDR 与元数据保持原样。'
         self.assertEqual(remove_omissions(untouched),untouched)
 
+    def test_fact_right_integer_constants_use_decimal_and_existing_precision(self):
+        # Independent cents: 225*n for n=1..7. Sum=6300 cents, mean=900 cents.
+        source = {'manifest': {'columns': [{'name': 'score', 'type': 'Decimal(80,2)'}]},
+                  'rows': [{'score': str(Decimal(225*n)/100)} for n in range(1, 8)]}
+        total = aggregate('sum', 'score')
+        engine = Engine(source)
+        for divisor in [7, 7.0, Decimal('7.000')]:
+            expression = {'op': 'divide', 'left': total, 'right': divisor}
+            value = engine.fact(expression)
+            self.assertEqual(value.value, engine.fact(aggregate('mean', 'score')).value)
+            self.assertEqual(render_fact(value, {}), '9.00')
+        for op, constant, expected in [('multiply', 100, Decimal(6300)), ('percent', 8, Decimal('787.5')),
+                                        ('divide', -7, Decimal(-9)), ('multiply', 0, Decimal(0))]:
+            with self.subTest(op=op, constant=constant):
+                expression = {'op': op, 'left': total, 'right': constant}
+                value = engine.fact(expression)
+                self.assertEqual(value.value, expected)
+                result = evaluate(source, {'schema_version': 1, 'markdown': '{{fact:computed}}',
+                                          'facts': {'computed': {'expression': expression}}}, True)
+                self.assertEqual(result['status'], 'verified')
+                self.assertEqual(result['omitted_count'], 0)
+        # Integer scaling must not round a large exact Decimal through float.
+        large = {'manifest': source['manifest'], 'rows': [{'score': '1000000000000000000000000000001.25'}]}
+        scaled = Engine(large).fact({'op': 'multiply', 'left': total, 'right': 1000})
+        self.assertEqual(scaled.value, Decimal('1000000000000000000000000000001250'))
+        # Existing combinations of data-derived branches remain available.
+        nested = {'op': 'subtract', 'left': {'op': 'divide', 'left': total, 'right': 7},
+                  'right': aggregate('min', 'score')}
+        self.assertEqual(engine.fact(nested).value, Decimal('6.75'))
+        with self.assertRaises(Invalid): engine.fact({'op': 'divide', 'left': total, 'right': 0})
+
+    def test_fact_constants_reject_non_data_roots_positions_and_non_integer_types(self):
+        source = {'manifest': {'columns': [{'name': 'score', 'type': 'Decimal(18,2)'}]},
+                  'rows': [{'score': str(Decimal(225*n)/100)} for n in range(1, 8)]}
+        total = aggregate('sum', 'score')
+        cases = [('standalone', 7), ('explicit_literal', {'op': 'literal', 'value': 7}),
+                 ('constant_only', {'op': 'divide', 'left': 14, 'right': 7})]
+        for op in ['add', 'subtract']:
+            cases.append((op, {'op': op, 'left': total, 'right': 7}))
+        for op in ['divide', 'multiply', 'percent']:
+            cases.append(('left_' + op, {'op': op, 'left': 7, 'right': total}))
+            for invalid in [True, False, '7', 7.5, Decimal('7.5'), {'op': 'literal', 'value': 7}]:
+                cases.append(('type_' + op, {'op': op, 'left': total, 'right': invalid}))
+        for name, expression in cases:
+            with self.subTest(name=name, expression=expression):
+                with self.assertRaises((Invalid, KeyError, TypeError)):
+                    Engine(source).fact(expression)
+                result = evaluate(source, {'schema_version': 1, 'markdown': '独立结论保留。无效值 {{fact:computed}}。',
+                                          'facts': {'computed': {'expression': expression}}}, True)
+                self.assertEqual(result['status'], 'partial')
+                self.assertEqual(result['omitted_count'], 1)
+                self.assertIn('独立结论保留。', result['markdown'])
+                self.assertNotIn('无效值', result['markdown'])
+
+    def test_fact_rejected_numeric_constants_audit_literal_without_values(self):
+        expression = {'op': 'add', 'left': aggregate('sum'), 'right': 123456789}
+        result = evaluate(envelope, {'schema_version': 1, 'markdown': '{{fact:computed}}',
+                                    'facts': {'computed': {'expression': expression}}}, True)
+        error = next(e for e in result['errors'] if e['code'] == 'unsupported_or_invalid_definition')
+        self.assertEqual(error['operations'], ['add', 'literal', 'source', 'sum'])
+        self.assertNotIn('123456789', str(error))
+
     def test_stddev_population_and_sample_match_hand_variance_and_mean_precision(self):
         # Independent constructions: population [11,15,11,15] has mean 13,
         # squared deviations 4+4+4+4, variance 4. Sample [6,8,10] has mean 8,

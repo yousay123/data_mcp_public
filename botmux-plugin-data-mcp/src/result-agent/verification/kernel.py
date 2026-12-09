@@ -30,6 +30,8 @@ def definition_operations(definition):
     operations = set()
     while pending:
         node = pending.pop()
+        if type(node) in (int, float, Decimal):
+            operations.add('literal')
         if not isinstance(node, dict):
             continue
         if 'op' in node:
@@ -465,7 +467,18 @@ class Engine:
         op = e.get('op')
         if op in ('add', 'subtract', 'multiply', 'divide', 'percent'):
             require(set(e) == {'op','left','right'})
-            return self.binary(op, self.fact(e['left'], context), self.fact(e['right'], context))
+            # The left branch always resolves through fact, so every accepted
+            # expression still reaches a data aggregate/value, never constants
+            # alone. Only a direct right numeric operand gets this exception.
+            left = self.fact(e['left'], context)
+            if type(e['right']) in (int, float, Decimal):
+                require(op in ('multiply', 'divide', 'percent'))
+                constant = number(e['right'])
+                require(constant == constant.to_integral_value())
+                right = Value(constant, plain(constant))
+            else:
+                right = self.fact(e['right'], context)
+            return self.binary(op, left, right)
         if op == 'aggregate':
             table = self.table(e)
             require(len(table.rows) == 1 and len(table.labels) == 1)
