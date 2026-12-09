@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -56,6 +56,30 @@ const cases={
   const again=await verifyQuantitativeCandidate({...options,taskId:randomUUID()});
   assert.equal(calls,1,'one task must never get a second content revision');
   assert.equal(first.audit.numericContentRepairs,1);assert.equal(again.audit.numericContentRepairs,1);assertQuantitativeSeal(again);
+ },
+ async regression(){
+  // One initial missing value. Independent source scores use the cent formula
+  // above; the deliberately unmatched literal is unrelated to those scores.
+  const draft=(version,after)=>JSON.stringify({schema_version:1,
+   markdown:(version==='original'?'初稿结论保留。':'修订结论保留。')+'合计 {{fact:total}}。'
+     +(after===2?'另值 999.99。':'')+'{{chart:'+version+'}}',
+   facts:{total:{expression:{op:after===0?'sum':'unsupported_synthetic',input:relation,column:'score'}}},
+   charts:{[version]:{expression:relation,x:'score',series:[{column:'score',kind:'line'}]}}});
+  for(const after of [0,1,2]){
+   const outbound=join(root,'comparison-'+after);mkdirSync(outbound);
+   let calls=0;
+   const result=await verifyQuantitativeCandidate({...args(),outbound,candidate:draft('original',1),repairContent:async()=>{calls++;return draft('revision',after);}});
+   const selected=after>1?'original':'revision';
+   assert.equal(calls,1);assert(result.markdown.startsWith(after>1?'初稿结论保留。':'修订结论保留。'),
+    'a revision with more omissions must retain the initial body; ties and improvements select the revision');
+   assert.equal(result.files.length,1);assert.equal(result.files[0].filename,'verified-'+selected+'.png');
+   const generated=readdirSync(outbound).filter(name=>name.startsWith('result-agent-')).map(name=>join(outbound,name)).sort();
+   assert.deepEqual(generated,result.files.map(file=>file.path).sort(),'only selected draft files may survive');
+   assert.equal(result.audit.numericOmittedBeforeRepair,1);assert.equal(result.audit.numericOmittedAfterRepair,after,'audit must retain the actual revision omission count');
+   assert.equal(result.audit.numericOmittedCount,Math.min(1,after),'delivered omission count belongs to the selected draft');
+   assert.equal(result.audit.numericContentRepairs,1);assert.equal(result.audit.numericDrafts.length,2);
+   assert.equal(safeQuantitativeAudit(result.audit).numericOmittedAfterRepair,after);assertQuantitativeSeal(result);
+  }
  },
  async boundaries(){
   let calls=0;

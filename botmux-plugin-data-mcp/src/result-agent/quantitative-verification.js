@@ -60,7 +60,7 @@ export async function verifyQuantitativeCandidate(options) {
   const withCounts = result => {
     Object.assign(result.audit, { numericContentRepairs: budget.used ? 1 : 0,
       numericOmittedBeforeRepair: budget.before ?? before,
-      numericOmittedAfterRepair: result.audit.numericOmittedCount ?? 0 });
+      numericOmittedAfterRepair: budget.after ?? (result.audit.numericOmittedCount ?? 0) });
     return result;
   };
   const now = Date.now(), remaining = options.deadlineMs - now;
@@ -105,7 +105,14 @@ export async function verifyQuantitativeCandidate(options) {
   try {
     const next = await Promise.race([attempt, timeout]);
     assertPinned();
-    next.audit = { ...initial.audit, ...next.audit, numericDrafts: safeNumericDrafts([...initial.audit.numericDrafts, ...next.audit.numericDrafts]) };
+    budget.after = next.audit.numericOmittedCount ?? 0;
+    const drafts = safeNumericDrafts([...initial.audit.numericDrafts, ...next.audit.numericDrafts]);
+    if (budget.after > before) {
+      cleanGenerated(next);
+      initial.audit.numericDrafts = drafts;
+      return withCounts(initial);
+    }
+    next.audit = { ...initial.audit, ...next.audit, numericDrafts: drafts };
     cleanGenerated(initial);
     return withCounts(next);
   } catch (error) {
