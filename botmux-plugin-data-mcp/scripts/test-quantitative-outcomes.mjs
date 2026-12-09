@@ -30,8 +30,8 @@ async function scenario(mode,extra={}){
    calls++;assert.equal(options.numericRepair,undefined,'no numeric rewrite protocol');
    const code={request_failed:'result_agent_model_request_failed',request_timeout:'result_agent_model_request_timeout',overall_timeout:'result_agent_timeout',cancelled:'result_agent_cli_stopped',auth:'result_agent_http_403',generic:'result_agent_claude_inference_failed',verifier_failed:'result_agent_numeric_verifier_failed'}[mode];
    if(code)throw Object.assign(new Error(code),{resultAgentAudit:extra.effects?{hostToolEffectsPossible:true}:{}});
-   const candidate=mode==='invalid'?'{"markdown":':JSON.stringify({schema_version:1,markdown:mode==='bad'?'安全的摘要。错误数字999.99。{{fact:sum}}':'{{fact:sum}}',facts:{sum:{expression:{op:'sum',input:{op:'source'},column:'amount'}}}});
-   try{return await verifyQuantitativeCandidate({candidate,envelope,source,files:[],outbound:root,taskId:options.taskId,python:quantitativeTestPython(),deadlineMs:config.deadlineMs,partial:true});}
+   const candidate=mode==='invalid'?'':mode==='bad'?'安全的摘要。错误数字999.99。合计 3.75。':'合计 3.75。';
+   try{return await verifyQuantitativeCandidate({candidate,envelope,source,files:[],outbound:root,taskId:options.taskId,python:quantitativeTestPython(),deadlineMs:config.deadlineMs,executionSources:{outputs:['3.75']}});}
    catch(error){error.resultAgentAudit={numericStatus:'failed',numericDrafts:error.numericDrafts};throw error;}
   }});
  let result,error;try{result=await runner({});}catch(issue){error=issue;}
@@ -49,10 +49,10 @@ async function scenario(mode,extra={}){
  if(delivered){assertQuantitativeSeal(result);assert(!result.markdown.includes('999'));
   if(mode==='pass'){assert.equal(result.audit.numericStatus,'verified');assert(result.markdown.includes('3.75'));}
   else if(mode==='bad'){assert(result.markdown.includes('安全的摘要'));assert(result.markdown.includes('3.75'));assert.equal(result.audit.numericStatus,'partial');}
-  else {assert(result.markdown.includes('分析部分未能通过核验'));assert(result.markdown.includes('0009'));assert(result.markdown.includes('1.25'));}
+  else {assert(result.markdown.includes('分析未能完成'));assert(result.markdown.includes('0009'));assert(result.markdown.includes('1.25'));}
  }else{assert(error);assert(userFailureMarkdown({error_code:error.message}).length);}
  if(mode==='bad')assert(event.numeric_verification.numericDrafts[0].reasons.some(r=>r.code==='unbound_quantitative_text'));
- if(mode==='invalid')assert(event.numeric_verification.numericDrafts[0].reasons.some(r=>r.code==='invalid_candidate'));
+ if(mode==='invalid')assert(event.numeric_verification.numericDrafts[0].reasons.some(r=>r.code==='no_deliverable_content'));
  assert(!JSON.stringify(event.numeric_verification).includes('999'));assert(!JSON.stringify(event).includes('amount'));
 }
 try{

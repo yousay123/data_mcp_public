@@ -1,4 +1,3 @@
-import { syntaxRepairPayload } from './json-syntax.js';
 import { combineQuantitativeAudit } from './quantitative-audit.js';
 import { createQuantitativeTaskRunner } from './quantitative-task.js';
 import { RESULT_WORKER_TIMEOUT_MS, DEFAULT_MODEL_REQUEST_TIMEOUT_MS, RESULT_TOOL_TIMEOUT_MS } from './execution-budget.js';
@@ -466,36 +465,9 @@ export async function runInternalResultAgent(options) {
       const limit = validatePreparedModelCapacity(capacity, config);
       nativeAudit.tokenBudgetStatus='checked';
       const recoverySource = options.numericVerification ? JSON.stringify(envelope) : undefined;
-      const syntaxRepairBudget = {used:false};
-      const requestSyntaxRepair = async (repairPayload, {signal,onRequest,deadlineMs=config.deadlineMs}) => {
-        const syntaxConfig={...config,deadlineMs:Math.min(config.deadlineMs,deadlineMs),signal,failOnHttpHeaders:true};
-        try {
-          requireTime(syntaxConfig);
-          const payload={...repairPayload,...samplingFields(config)};
-          const counted=await postModelAttempt({...syntaxConfig,endpoint:config.tokenizeEndpoint,
-            requestTimeoutMs:Math.min(config.requestTimeoutMs,30000)},JSON.stringify({...payload,add_generation_prompt:true}),
-            options.runtimeConfig,options.onTestExceptionUsed,'tokenize');
-          const {count,max_model_len:limit}=counted.data||{};
-          if(!Number.isSafeInteger(count)||count<0||!Number.isSafeInteger(limit)||limit-count-1024<256)
-            throw new Error('result_agent_model_request_failed');
-          payload.max_tokens=Math.min(config.maxTokens??Infinity,config.tokenCap??Infinity,limit-count-1024);
-          requireTime(syntaxConfig); onRequest();
-          // Exactly one inference request: no tools, retry, expansion or CLI
-          // restart, so syntax repair cannot replay a user-resource write.
-          const response=await postModelAttempt(syntaxConfig,JSON.stringify(payload),options.runtimeConfig,options.onTestExceptionUsed);
-          return typeof response.message?.content==='string'?response.message.content:null;
-        } catch(error) {
-          requireTime(syntaxConfig);
-          if(['result_agent_network_error','result_agent_invalid_json','result_agent_invalid_response','result_agent_output_truncated'].includes(error.message)
-            || /^result_agent_http_(?!401$|403$)[45][0-9]{2}$/.test(error.message)) throw new Error('result_agent_model_request_failed');
-          throw error;
-        }
-      };
-      const repairQuantitativeSyntax = options.numericVerification ? info =>
-        requestSyntaxRepair(syntaxRepairPayload(config.model,info),info) : undefined;
       const run=createQuantitativeTaskRunner({ runTask:runNativeResultTask,
         recoverTask: options.numericVerification ? task => runNativeQuantitativeFallback({ ...task, envelope: JSON.parse(recoverySource) }) : undefined,
-        taskOptions:{...options,repairQuantitativeSyntax,syntaxRepairBudget,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
+        taskOptions:{...options,config:{...config,contextLimitTokens:limit},envelope,outputs,validateNarrative:validateAuthoredNarrative},
         checkTime:()=>requireTime(config), combineAudit:combinedModelTrace });
       let result;
       try{result=await run({});}

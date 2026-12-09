@@ -1,0 +1,111 @@
+import json
+import sys
+import unittest
+from decimal import Decimal
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src/result-agent/verification'))
+from numeric_check import verify, POLICY
+
+# Independent integer-index formula; no business records or example outputs.
+ROWS = [{'amount': str(Decimal(n * 173 + 41) / 100)} for n in range(1, 7)]
+ENVELOPE = {'manifest': {'columns': ['amount']}, 'rows': ROWS}
+TOTAL = sum(Decimal(row['amount']) for row in ROWS)
+
+
+def check(text, outputs=(), envelope=ENVELOPE, **more):
+    return verify(dict(envelope=envelope, candidate=text, execution_outputs=outputs, **more))
+
+
+class NumericExecutionCheck(unittest.TestCase):
+    def test_total_typo_is_omitted_not_the_independent_conclusion(self):
+        wrong = TOTAL / 10
+        result = check(f'合计 {wrong:.2f} 元。结论仍保留。', [str(TOTAL)])
+        self.assertNotIn('合计', result['markdown'])
+        self.assertIn('结论仍保留', result['markdown'])
+        self.assertEqual(result['omitted_count'], 1)
+        self.assertEqual(check(f'合计 {TOTAL:.2f} 元。', [str(TOTAL)])['status'], 'verified')
+
+    def test_scales_and_rounding_use_original_values(self):
+        amount = Decimal(sum(n * 130003 + 37 for n in range(1, 9))) / 100
+        outputs = [str(amount)]
+        right = amount / 10000
+        result = check(f'合计 {right:.2f} 万元。', outputs)
+        self.assertEqual(result['status'], 'verified')
+        wrong = right / 10
+        self.assertEqual(check(f'合计 {wrong:.2f} 万元。独立结论。', outputs)['omitted_count'], 1)
+        for suffix, scale in [('K',1000),('M',1000000),('亿',100000000)]:
+            with self.subTest(suffix=suffix):
+                self.assertEqual(check(f'合计 {amount/scale:.8f}{suffix}。',outputs)['status'],'verified')
+
+    def test_percent_requires_observed_ratio_or_explicit_percent(self):
+        ratio = Decimal(3) / 8
+        self.assertEqual(check('占比 0.375%。保留结论。',[str(ratio)])['omitted_count'],1)
+        self.assertEqual(check('占比 37.50%。',[str(ratio)])['status'],'verified')
+        self.assertEqual(check('占比 37.50%。',['37.5%'])['status'],'verified')
+        self.assertEqual(check('比值 0.375。',[str(ratio)])['status'],'verified')
+        self.assertEqual(check('占比 37.50%。',['37.5'])['omitted_count'],1)
+
+    def test_source_cells_are_evidence_without_execution(self):
+        self.assertEqual(check('来源 2.14 元。')['status'],'verified')
+        percent_source={'manifest':{'columns':['value']},'rows':[{'value':'37.5%'}]}
+        self.assertEqual(check('占比 37.5%。',envelope=percent_source)['status'],'verified')
+        self.assertEqual(check('占比 2.14%。')['omitted_count'],1)
+
+    def test_tables_share_the_body_check_and_headers_are_free_text(self):
+        result=check('| 中文表头 |\n| --- |\n| 2.14 |\n| 98765.43 |\n\n独立结论。')
+        self.assertIn('中文表头',result['markdown']);self.assertIn('2.14',result['markdown'])
+        self.assertNotIn('98765.43',result['markdown']);self.assertIn('独立结论',result['markdown'])
+        self.assertEqual(result['omitted_count'],1)
+
+    def test_dates_years_row_numbers_and_resource_names_are_metadata(self):
+        text='1997年4月。1997-04-03。04-03。最近7天。1月。年份：1997。第9行。\n1. 独立结论。\n![图](chart-987.png)'
+        result=check(text, resource_urls=['chart-987.png'])
+        self.assertEqual(result['omitted_count'],0)
+        self.assertIn('1997-04-03',result['markdown'])
+        self.assertIn('第9行',result['markdown'])
+
+    def test_integers_and_scientific_execution_output(self):
+        result=check('合计 7000 笔。',['7e3'])
+        self.assertEqual(result['status'],'verified')
+        self.assertEqual(check('合计 7001 笔。',['7e3'])['omitted_count'],1)
+
+    def test_small_plain_counts_and_ranks_remain_without_printing(self):
+        # Separate fixed integer formulas for groups, display limit and rank.
+        groups, top, rank = 2 * 7, 2 ** 3, 2 * 3
+        text = f'共 {groups} 组。Top {top} 如下。前 {rank} 项占比高。'
+        result = check(text)
+        self.assertEqual(result['omitted_count'], 0)
+        self.assertIn(text, result['markdown'])
+        for value in ['0', '99', '+99', '-99', '0008']:
+            with self.subTest(value=value):
+                self.assertEqual(check(f'项目 {value} 个。')['omitted_count'], 0)
+
+    def test_integer_boundary_and_explicit_formats_stay_checked(self):
+        for text in ['100', '-100', '1001', '99.0', '0,008', '8元', '8万', '8亿', '8K', '8M', '8%', '8％', '8e0', '$8', '¥8', '￥ 8', '€8', '£8', '8 $']:
+            with self.subTest(text=text):
+                result = check(f'值 {text}。独立结论。')
+                self.assertEqual(result['omitted_count'], 1)
+                self.assertIn('独立结论', result['markdown'])
+
+    def test_not_a_self_declared_ledger_or_formula_language(self):
+        result=check('未经执行的计算 53.21。独立结论。')
+        self.assertEqual(result['omitted_count'],1)
+        self.assertNotIn('53.21',result['markdown'])
+        self.assertEqual(result['policy'],POLICY)
+
+    def test_incomplete_capture_disclosed_no_source_values_in_audit(self):
+        result=check('来源 2.14 元。',execution_incomplete=True)
+        self.assertEqual(result['status'],'partial')
+        self.assertNotIn('未能采集',result['markdown'])
+        self.assertTrue(any(e['code']=='execution_evidence_incomplete' for e in result['errors']))
+        self.assertEqual(set(result['source_audit']),{'kinds','count','hash'})
+        self.assertNotIn('2.14',json.dumps(result['source_audit']))
+
+    def test_free_chart_protocol_preserved_without_parsing_configuration(self):
+        chart='```vega-lite\n{"width":765,"data":{"values":[{"x":1,"y":2}]}}\n```'
+        result=check('结论。\n'+chart)
+        self.assertIn(chart,result['markdown'])
+        self.assertIn('图表未经程序核验',result['markdown'])
+
+
+if __name__ == '__main__': unittest.main()

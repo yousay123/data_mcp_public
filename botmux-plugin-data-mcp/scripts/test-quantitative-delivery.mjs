@@ -1,9 +1,8 @@
-import { safeQuantitativeAudit } from '../src/result-agent/quantitative-audit.js';
-import { quantitativeTestPython } from './quantitative-test-python.mjs';
+import { COMPUTED_VALUE_PRINT_INSTRUCTION } from '../src/result-agent/verification-guide.js';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, readdirSync, statSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,133 +13,73 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
-let mode='good', calls=0, queryCalls=0, syntaxCalls=0;
-const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,
- columns:[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}],
- rows:[{date:'2001-01-01',amount:'2.10',private:sentinel},{date:'2001-01-02',amount:'3.20',private:sentinel}],
- result_context:canonicalContext([{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}])};
+let mode='good',calls=0,queryCalls=0;
+// Independent two-row decimal fixture; the script computes its sum at runtime.
+const columns=[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}];
+const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,columns,
+ rows:[{date:'2001-01-01',amount:'2.10',private:sentinel},{date:'2001-01-02',amount:'3.20',private:sentinel}],result_context:canonicalContext(columns)};
+const calculation='import json\nfrom decimal import Decimal\nfrom pathlib import Path\nr=json.loads(Path("input.json").read_text())["rows"]\ntotal=sum(Decimal(x["amount"]) for x in r)\nratio=Decimal(r[0]["amount"])/total\n';
 const server=createServer(async(req,res)=>{
- let body='';for await(const chunk of req)body+=chunk;
- res.setHeader('content-type','application/json');
+ let body='';for await(const chunk of req)body+=chunk;res.setHeader('content-type','application/json');
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
- if(req.url==='/v1/chat/completions'){
-  const repair=JSON.parse(body);assert.equal(repair.tools,undefined);
-  const info=JSON.parse(repair.messages.at(-1).content);
-  syntaxCalls++;
-  if(['syntax_ok','broken'].includes(mode))assert(info.offset===null || Number.isSafeInteger(info.offset));
-  const corrected=mode==='syntax_ok'?info.candidate.slice(0,-1):info.candidate;
-  res.end(JSON.stringify({choices:[{message:{content:corrected},finish_reason:'stop'}]}));return;
- }
- calls++;
- const request=JSON.parse(body);
- assert(request.prompt.includes('Write the final quantitative candidate JSON'));
- assert(!request.prompt.includes('generate the final user-facing Markdown as reply.md'));
- assert(!request.prompt.includes('Final reply is user-facing Markdown.'));
- const candidate={schema_version:1,markdown:'结果如下。\n{{fact:total}}\n{{table:detail}}',
-  facts:{total:{expression:{op:'sum',column:'amount',input:{op:'source'}}}},
-  tables:{detail:{expression:{op:'source'},columns:['date','amount']}}};
- if(mode==='unsupported')candidate.facts.total.expression.op='unsupported_synthetic';
- if(mode==='single_ref')candidate.markdown=candidate.markdown.replaceAll('{{','{').replaceAll('}}','}');
- if(mode==='invalid_numeral'||mode==='partial')candidate.markdown='安全的摘要。错误数字999.99。外链 [打开](https://outside.invalid/path?note=ok)。'+candidate.markdown;
- if(mode==='fail'){candidate.facts={};candidate.tables={};candidate.markdown='{{fact:missing}}';}
- if(mode==='qualitative'){candidate.facts={};candidate.tables={};candidate.markdown='坏引用 [打开](https://outside.invalid/path?x=999\n\n可能与结算节奏有关。1月范围需要确认。请核实口径。';}
- const draft=mode==='empty'?'':mode==='markdown'?'请核实口径。999.99。':mode==='syntax_ok'?JSON.stringify(candidate)+'}':mode==='broken'?' {"markdown":':mode==='fenced'?'```json\n'+JSON.stringify(candidate)+'\n```':JSON.stringify(candidate);
- res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:draft}));
+ calls++;const request=JSON.parse(body);assert(request.prompt.includes('generate the final user-facing Markdown as reply.md'));
+ assert(!request.prompt.includes('Write the final quantitative candidate JSON'));assert(request.prompt.includes(COMPUTED_VALUE_PRINT_INSTRUCTION),'actual CLI task must carry the computed-value printing instruction');
+ let reply='合计 5.30。结论保留。';let executionScript=calculation+'print(total)\nprint(ratio)\nprint(total/len(r))\nimport statistics\nvalues=[Decimal(x["amount"]) for x in r]\nprint(statistics.pstdev(values))\nprint((values[1]-values[0])/values[0])';
+ if(mode==='computed')reply='合计 5.30。日均 2.65。标准差 0.55。环比 52.38%。结论保留。';
+ if(mode==='wrong')reply='合计 0.53。结论保留。';
+ if(mode==='foreign_execution')reply='合计 5.30。结论保留。';
+ if(mode==='no_execution'){executionScript=undefined;reply='合计 5.30。结论保留。';}
+ if(mode==='percent_bad')reply='占比 0.3962%。结论保留。';
+ if(mode==='percent_good')reply='占比 39.62%。结论保留。';
+ if(mode==='table')reply='| 中文表头 |\n| --- |\n| 5.30 |\n| 87654.32 |\n\n结论保留。';
+ if(['file_only','retry_file'].includes(mode))executionScript=calculation+'Path("tmp/result.json").write_text(json.dumps({"total":str(total)}))\nprint("computed")';
+ if(mode==='qualitative'){executionScript=undefined;reply='可能与结算节奏有关。请核实口径。';}
+ if(mode==='empty')reply='';
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:reply,executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${port}/tokenize`,
- 'DATA_MCP_RESULT_MODEL_REQUEST_TIMEOUT_MS=1000',
  'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1','DATA_MCP_RESULT_MODEL=synthetic',
  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${port}/controller`)}`,
- `DATA_MCP_RESULT_CLI_PYTHON=${quantitativeTestPython()}`,
- 'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef'].join('\n'),{mode:0o600});
+ 'DATA_MCP_RESULT_CLI_PYTHON=python3','DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef'].join('\n'),{mode:0o600});
 const fake=installFakeBotmux(root);
 const caller={requestUserOpenId:'ou_test',requestUserUnionId:'on_test',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_numeric',hostCapabilities:['result_delivery_receipt_only_v1']};
-async function run(name='deliver_query_result_for_user',extra={}){
- const child=spawn(process.execPath,[join(plugin,'dist/mcp/server.js')],{cwd:plugin,env:fake.env({
-  BOTMUX_PLUGIN_HOME:home,KSHER_AGENT_DATA_MCP_ENV_FILE:envfile,DATA_MCP_SERVICE_SOCKET_PATH:'disabled',
-  DATA_MCP_RUN_QUERY_ENDPOINT:`http://127.0.0.1:${port}/query`,DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',
-  DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID:'cli_synthetic',...extra}),stdio:['pipe','pipe','pipe']});
+async function run(name='deliver_query_result_for_user'){
+ const child=spawn(process.execPath,[join(plugin,'dist/mcp/server.js')],{cwd:plugin,env:fake.env({BOTMUX_PLUGIN_HOME:home,KSHER_AGENT_DATA_MCP_ENV_FILE:envfile,
+ DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_RUN_QUERY_ENDPOINT:`http://127.0.0.1:${port}/query`,DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID:'cli_synthetic'}),stdio:['pipe','pipe','pipe']});
  let out='',err='';child.stdout.on('data',c=>out+=c);child.stderr.on('data',c=>err+=c);
- const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{
-  try{assert.equal(code,0);assert(!err.includes(sentinel));resolve(out.trim().split('\n').map(JSON.parse));}catch(e){reject(e);}})});
- child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{query_plan_id:'qplan_synthetic',sql:'SELECT fixture',question:'查看结果',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:caller}}})+'\n');
+ const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{try{assert.equal(code,0);assert(!err.includes(sentinel));resolve(out.trim().split('\n').map(JSON.parse));}catch(e){reject(e);}})});
+ child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{query_plan_id:'qplan_synthetic',sql:'SELECT fixture',question:'查看合成结果',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:caller}}})+'\n');
  return (await done)[0];
 }
 try{
- for(mode of ['good','unsupported','syntax_ok','single_ref','invalid_numeral','partial','qualitative','fail','markdown','broken','fenced','empty','cli_crash']){
-  calls=0;syntaxCalls=0;const before=queryCalls;const result=await run();
-  const visible=JSON.stringify(result.result.content);
-  assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
-  const delivery=result.result._meta?.botmuxHostDelivery;
-  assert(delivery,'failure or result must be handed to the existing user-visible host path');
-  if(mode==='cli_crash'){
-   assert(delivery.markdown.includes('错误编号'));assert(!delivery.markdown.includes('5.30'));
-  }else if(mode==='unsupported'){
-   assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(!delivery.markdown.includes('5.30'));
-   assert(delivery.markdown.includes('2.10'));assert(!delivery.markdown.includes('错误编号'));
-  }else if(mode==='fail'){
-   assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(!delivery.markdown.includes('2.10'));assert(!delivery.markdown.includes('（未核验）'));assert(!delivery.markdown.includes('999'));
-  }else if(mode==='broken'||mode==='empty'){
-   assert(delivery.markdown.includes('分析部分未能通过核验'));assert(delivery.markdown.includes('2.10'));
-  }else if(mode==='markdown'){
-   assert(delivery.markdown.includes('请核实口径'));assert(!delivery.markdown.includes('999'));
-  }else if(mode==='qualitative'){
-   assert(delivery.markdown.includes('可能与结算节奏有关'));assert(delivery.markdown.includes('请核实口径'));assert(delivery.markdown.includes('1月'));assert(!delivery.markdown.includes('numeric_verification'));
-  }else{
-   assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('999'));assert(!delivery.markdown.includes('outside.invalid'));
-   if(mode==='partial')assert(delivery.markdown.includes('安全的摘要'));
-
-  }
-  if(mode==='single_ref')assert(!/\{(?:fact|table|chart):/.test(delivery.markdown),'single-brace references must not reach the user');
-  assert.equal(queryCalls-before,1,'repair must not requery');
-  assert.equal(calls,1,'exactly one native draft');
-  assert.equal(syntaxCalls,['broken','syntax_ok'].includes(mode)?1:0,'only malformed JSON gets one syntax request');
+ for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','qualitative','empty','cli_crash']){
+  calls=0;const before=queryCalls;const result=await run();
+  const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
+  const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
+  if(mode==='cli_crash')assert(delivery.markdown.includes('错误编号'));
+  else if(['wrong','no_execution','foreign_execution','percent_bad','retry_file'].includes(mode)){
+   assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(delivery.markdown.includes('结论保留'));assert(!delivery.markdown.includes('错误编号'));
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution','retry_file'].includes(mode)?'5.30':'0.3962'));
+  }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
+  else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
+  else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
+  else if(mode==='empty'){assert(delivery.markdown.includes('分析未能完成'));assert(delivery.markdown.includes('2.10'));}
+  else { assert(delivery.markdown.includes('5.30'),mode);if(mode==='computed')for(const token of ['2.65','0.55','52.38%'])assert(delivery.markdown.includes(token),token); }
+  assert(!delivery.markdown.includes('未能采集'));assert(!delivery.markdown.includes('failed_command'));
+  assert.equal(queryCalls-before,1);assert.equal(calls,1,'no syntax/content rewrite or additional model round');
  }
- mode='good';calls=0;const before=queryCalls;
- const continued=await run('continue_query_result_for_user');
- assert(continued.result._meta.botmuxHostDelivery.markdown.includes('5.30'));
- assert.equal(queryCalls,before,'follow-up verifies its locked source without new SQL');
- const diagnostics=join(home,'active-results-v1','numeric-rejections');
- assert(existsSync(diagnostics),'installed worker must include and invoke the local diagnostic module');
- const privateFiles=readdirSync(diagnostics).filter(name=>name.endsWith('.json'));
- const privateDefinitions=privateFiles.flatMap(name=>{
-  const path=join(diagnostics,name);assert.equal(statSync(path).mode&0o777,0o600);
-  const text=readFileSync(path,'utf8');assert(!text.includes(sentinel));
-  return JSON.parse(text);
- });
- assert(privateDefinitions.some(record=>record.kind==='fact'&&record.definition.expression?.op==='unsupported_synthetic'),
-  'actual built MCP/worker must persist rejected definitions locally');
- assert(privateDefinitions.every(record=>Object.keys(record).sort().join(',')==='definition,kind,taskId'));
- const audits=join(home,'active-results-v1','audit.jsonl');
- assert(existsSync(audits),'host audit must be persisted');
- if(existsSync(audits)){
-  const text=readFileSync(audits,'utf8');assert(!text.includes(sentinel));assert(!text.includes('amount 合计'));
-  const traces=text.trim().split('\n').map(JSON.parse).filter(e=>e.numeric_verification?.numericDrafts?.length).map(e=>e.numeric_verification);
-  assert(traces.length,'numeric draft diagnostics must persist into the host audit');
-  assert(traces.some(e=>e.numericSourceAudit?.count>0),'source summaries must persist through the actual worker/server/store path');
-  assert(traces.some(e=>e.numericOmittedCount>0),'omission counts must persist without original values');
-  assert(traces.filter(e=>e.numericSourceAudit).every(e=>
-   Object.keys(e.numericSourceAudit).sort().join(',')==='count,hash,kinds'
-   && /^[a-f0-9]{64}$/.test(e.numericSourceAudit.hash)
-   && e.numericSourceAudit.kinds.every(kind=>['source','fact','table','chart'].includes(kind))));
-  assert(traces.every(e=>!['numericContentRepairs','numericOmittedBeforeRepair','numericOmittedAfterRepair'].some(key=>key in e)),
-   'removed content-revision counters must not persist');
-  assert(traces.some(e=>e.numericStatus==='failed'&&e.numericDrafts[0]?.reasons.some(r=>r.code==='inference_failed')),'CLI failure must retain unavailable-draft diagnostics in actual runtime/store');
-  assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='invalid_candidate'))));
-  assert(traces.some(e=>e.numericDrafts.some(d=>d.reasons.some(r=>r.code==='unbound_quantitative_text'))));
-  assert(!JSON.stringify(traces).includes('private'));assert(!JSON.stringify(traces).includes('5.30'));
-
- }
- const safe=safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:'initial',format:'json',status:'repair',id:sentinel,reasons:[{kind:'fact',code:'unsupported_or_invalid_definition',id:sentinel},{kind:'narrative',code:sentinel}]}]});
- assert(!JSON.stringify(safe).includes(sentinel));assert.equal(safe.numericDrafts[0].reasons.length,1);
- assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:[{stage:sentinel,format:'json',status:'repair'}]}).numericDrafts.length,0);
- assert.equal(safeQuantitativeAudit({numericStatus:'failed',numericDrafts:Array(30).fill(safe.numericDrafts[0])}).numericDrafts.length,4);
- const sourceAudit=safeQuantitativeAudit({numericStatus:'verified',numericSourceAudit:{kinds:['fact',sentinel],count:1,hash:'a'.repeat(64),text:sentinel}});
- assert.deepEqual(sourceAudit.numericSourceAudit,{kinds:['fact'],count:1,hash:'a'.repeat(64)});
- assert(!JSON.stringify(sourceAudit).includes(sentinel));
- assert(!safeQuantitativeAudit({numericStatus:'verified',numericSourceAudit:{kinds:['fact'],count:1,hash:sentinel}}).numericSourceAudit);
- console.log('numeric MCP: single native draft, no numeric content revision, syntax-only correction, no extra SQL and receipt/audit isolation passed');
-}finally{await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}
+ mode='good';const before=queryCalls;const continued=await run('continue_query_result_for_user');
+ assert(continued.result._meta.botmuxHostDelivery.markdown.includes('5.30'));assert.equal(queryCalls,before,'follow-up uses its locked source');
+ const auditPath=join(home,'active-results-v1','audit.jsonl');assert(existsSync(auditPath));
+ const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));
+ const traces=raw.trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean);
+ assert(traces.some(e=>e.numericExecutionCommands>0));assert(traces.some(e=>e.numericExecutionFiles>0));assert(traces.some(e=>e.numericOmittedCount>0));
+ const failedFileTraces=traces.filter(e=>e.numericFileEvidenceSkipReasons?.includes('failed_command'));
+ assert(failedFileTraces.some(e=>e.numericOmittedCount>0),'skip reasons persist with total omitted count');
+ assert(failedFileTraces.some(e=>e.numericOmittedCount===0),'successful printed results survive earlier failed commands');
+ assert(traces.filter(e=>e.numericSourceAudit).every(e=>e.numericSourceAudit.kinds.every(kind=>['source','execution'].includes(kind))));
+ console.log('numeric MCP: actual Python stdout/file provenance, partial body/table/percent checks, one draft/query, protected receipt and persistent audit isolation passed');
+}finally{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

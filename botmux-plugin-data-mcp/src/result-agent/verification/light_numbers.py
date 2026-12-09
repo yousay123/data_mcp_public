@@ -1,22 +1,25 @@
 """Task-local numeric-source matching, deliberately without sentence semantics.
 
-Only explicit numeric formats are checked. A match is evidence of a value's
+Display numbers are checked outside known metadata. A match is evidence of a value's
 presence, never proof of its label, unit, date, scope or interpretation.
 """
 from bisect import bisect_left
 import decimal
 import re
+import unicodedata
 from decimal import Decimal, localcontext
 
 NUMBER = re.compile(
-    r'(?<![0-9_.])(?P<value>[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]+)?|[0-9]+\.[0-9]+|[0-9]+(?=[ \t]*[%％元万亿])))'
-    r'(?P<suffix>[ \t]*(?:[KM万亿](?:元)?|[%％]|元))?(?![0-9.eE])')
+    r'(?<![A-Za-z0-9_.])(?P<value>[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)'
+    r'(?P<suffix>[ \t]*(?:[KM万亿](?:元)?|[%％]|元))?(?![A-Za-z0-9_.])')
 DATE_OR_REFERENCE = re.compile(
-    r'(?<![0-9])[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?![0-9])'
-    r'|\{\{(?:fact|table|chart):[a-zA-Z][a-zA-Z0-9_]{0,63}\}\}')
+    r'(?<![0-9])[0-9]{4}[-/.][0-9]{1,2}[-/.][0-9]{1,2}(?:[ T][0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?(?![0-9])'
+    r'|[0-9]{4}[ \t]*年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?'
+    r'|(?<![0-9])(?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12][0-9]|3[01])(?![0-9])'
+    r'|[0-9]+[ \t]*(?:天|日|周|月|年|号)|(?:年份|年度)[：: \t]*[0-9]{4}'
+    r'|第[0-9]+[行列项]|^[ \t]*[0-9]+[.)、](?=[ \t])', re.M)
 SCALES = {'K': Decimal(1000), 'M': Decimal(1000000), '万': Decimal(10000), '亿': Decimal(100000000)}
 OMISSION = '\ufdd0numeric_omission\ufdd1'
-FORMAT_OR_MARKER = re.compile(r'（未核验）|\(未核验\)|' + NUMBER.pattern)
 
 
 def remove_omissions(text, preserved=()):
@@ -79,7 +82,23 @@ class NumericSources:
             for item in value: self.add(item)
         elif (n := numeric(value)) is not None:
             self.values.add(n)
+        elif isinstance(value, str) and (match := NUMBER.fullmatch(value.strip())):
+            self.add_match(match)
         self.ordered = None
+
+    def add_match(self, match):
+        n = numeric(match['value'].replace(',', ''))
+        if n is None: return
+        suffix = (match['suffix'] or '').strip()
+        scale = Decimal('0.01') if suffix in ('%', '％') else SCALES.get(suffix.removesuffix('元'), Decimal(1))
+        with localcontext() as ctx:
+            ctx.prec = max(80, len(n.as_tuple().digits) + 32)
+            self.values.add(n * scale)
+        self.ordered = None
+
+    def add_output(self, text):
+        if isinstance(text, str):
+            for match in NUMBER.finditer(text): self.add_match(match)
 
     def matches(self, match):
         text = match['value'].replace(',', '')
@@ -87,7 +106,7 @@ class NumericSources:
         if n is None: return False
         places = len(text.partition('.')[2])
         suffix = (match['suffix'] or '').strip()
-        scale = SCALES.get(suffix.removesuffix('元'), Decimal(1))
+        scale = Decimal('0.01') if suffix in ('%', '％') else SCALES.get(suffix.removesuffix('元'), Decimal(1))
         if self.ordered is None: self.ordered = sorted(self.values)
         with localcontext() as ctx:
             ctx.prec = max(80, len(n.as_tuple().digits) + 32)
@@ -114,8 +133,18 @@ def replace_unmatched(text, sources, resources=()):
     def replace(match):
         nonlocal unmatched
         if any(match.start() < end and match.end() > start for start, end in protected): return match[0]
+        # Small unformatted integers commonly describe list sizes/ranks. Keep
+        # currency, scale, percentage, decimal and grouped formats in scope.
+        before, after = match.start() - 1, match.end()
+        while before >= 0 and text[before] in ' \t': before -= 1
+        while after < len(text) and text[after] in ' \t': after += 1
+        currency = (before >= 0 and unicodedata.category(text[before]) == 'Sc'
+                    or after < len(text) and unicodedata.category(text[after]) == 'Sc')
+        if not currency and not (match['suffix'] or '').strip() and re.fullmatch(r'[+-]?[0-9]+', match['value']):
+            value = numeric(match['value'])
+            if value is not None and abs(value) < 100: return match[0]
         sources.checked += 1
         if match['value'] is not None and sources.matches(match): return match[0]
         unmatched += 1
         return OMISSION
-    return FORMAT_OR_MARKER.sub(replace, text), unmatched
+    return NUMBER.sub(replace, text), unmatched
