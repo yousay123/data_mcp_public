@@ -25,9 +25,9 @@ export function safeQuantitativeAudit(value) {
   const numericSourceAudit = safeNumericSourceAudit(value.numericSourceAudit);
   return { numericStatus: value.numericStatus,
     ...(numericSourceAudit ? { numericSourceAudit } : {}),
-    ...Object.fromEntries(['numericFacts', 'numericTables', 'numericCharts', 'numericUnverifiedFiles', 'numericOmittedImages', 'numericOmittedCount']
+    ...Object.fromEntries(['numericFacts', 'numericTables', 'numericCharts', 'numericUnverifiedFiles', 'numericOmittedImages', 'numericOmittedCount', 'numericOmittedBeforeRepair', 'numericOmittedAfterRepair']
       .filter(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000).map(key => [key, value[key]])),
-    ...Object.fromEntries([['numericSyntaxRepairs',1],['numericSyntaxRepairMs',3600000]].filter(([key,cap]) =>
+    ...Object.fromEntries([['numericContentRepairs',1],['numericSyntaxRepairs',1],['numericSyntaxRepairMs',3600000]].filter(([key,cap]) =>
       Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= cap).map(([key]) => [key,value[key]])),
     numericDrafts: safeNumericDrafts(value.numericDrafts),
     ...(['result_agent_model_request_failed', 'result_agent_model_request_timeout'].includes(value.numericModelFailure)
