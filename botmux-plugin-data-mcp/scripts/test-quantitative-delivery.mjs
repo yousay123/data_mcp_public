@@ -24,6 +24,7 @@ const server=createServer(async(req,res)=>{
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
  calls++;const request=JSON.parse(body);assert(request.prompt.includes('generate the final user-facing Markdown as reply.md'));
+ assert(request.prompt.includes("In tables, keep each cell to that column's value only (for example, a date column holds only the date); put notes such as baselines or caveats in the heading or a note below the table."),'actual CLI task must carry table-cell guidance with numeric verification on or off');
  assert(!request.prompt.includes('Write the final quantitative candidate JSON'));if(currentGate)assert(request.prompt.includes(COMPUTED_VALUE_PRINT_INSTRUCTION),'actual CLI task must carry the computed-value printing instruction');
  if(currentGate)assert(request.prompt.includes('For numbers about a specific entity or day, directly quote the values your program printed or wrote for that entity or day rather than summarizing a range from memory; when a range is needed, compute and quote its minimum and maximum for that same entity or day.'),'actual CLI task must carry entity-specific value and computed-range guidance');
  let reply='合计 5.30。结论保留。';let executionScript=calculation+'print(total)\nprint(ratio)\nprint(total/len(r))\nimport statistics\nvalues=[Decimal(x["amount"]) for x in r]\nprint(statistics.pstdev(values))\nprint((values[1]-values[0])/values[0])';
