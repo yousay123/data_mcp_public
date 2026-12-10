@@ -249,7 +249,7 @@ def chart(rows, x, y, path, kind='line', title=None, xlabel=None, ylabel=None):
 
 
 def render_reply(title='', scope='', rows=(), columns=None, method=(), evidence=None, conclusions=''):
-    """Editable Markdown only. Provenance labels are supplied, never inferred."""
+    """Return editable Markdown and echo it to stdout as ordinary execution output."""
     _event('use', 'render_reply')
     def cell(value):
         return str(value).replace('\\', '\\\\').replace('|', '\\|').replace('\n', ' ')
@@ -261,8 +261,12 @@ def render_reply(title='', scope='', rows=(), columns=None, method=(), evidence=
         table = ['| ' + ' | '.join(map(cell, labels)) + ' |', '| ' + ' | '.join('---' for _ in columns) + ' |'] if columns else []
         table += ['| ' + ' | '.join(cell(row.get(c, '')) for c in columns) + ' |' for row in rows] if columns else []
         methods = [method] if isinstance(method, str) else method if isinstance(method, (list, tuple)) else []
-        return '\n\n'.join(part for part in [('# ' + str(title)) if title else '', str(scope), '\n'.join(table),
+        rendered = '\n\n'.join(part for part in [('# ' + str(title)) if title else '', str(scope), '\n'.join(table),
             str(conclusions), ('我是怎么算的\n' + '\n'.join('- ' + str(v) for v in methods)) if methods else ''] if part)
+        if rendered:
+            try: print(rendered)
+            except (OSError, ValueError): pass  # Optional echo must not reject a valid report.
+        return rendered
     except (ValueError, TypeError):
         _event('skip', 'unsupported_input')
         return ''  # Caller can render any other representation normally.

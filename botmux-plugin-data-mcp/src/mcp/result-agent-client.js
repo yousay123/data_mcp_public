@@ -1,3 +1,4 @@
+import { startTaskDiagnosticCleanup } from '../result-agent/task-diagnostics.js';
 import { prepareResultTransfer } from './result-transfer.js';
 import { RESULT_WORKER_TIMEOUT_MS } from '../result-agent/execution-budget.js';
 import { spawn } from 'node:child_process';
@@ -11,6 +12,7 @@ const MAX_IPC_BYTES = 40 * 1024 * 1024;
 const AGENT_TIMEOUT_MS = RESULT_WORKER_TIMEOUT_MS;
 const workerPath = fileURLToPath(new URL('../result-agent/worker.js', import.meta.url));
 const CONFIG_KEYS = [
+  'DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID',
   'DATA_MCP_RESULT_EXECUTOR',
   'DATA_MCP_RESULT_CLI_BIN',
   'DATA_MCP_RESULT_CLI_KIND',
@@ -48,6 +50,7 @@ export async function runIsolatedResultAgent(options) {
   const startedAt=Date.now();
   const taskId=randomUUID();
   sweepStaleResultTasks(options.pluginHome);
+  startTaskDiagnosticCleanup(options);
   let completed = false;
   let transfer;
   let transferMetadata={resultTransferMode:'plain'};
@@ -60,9 +63,11 @@ export async function runIsolatedResultAgent(options) {
   const request = {
     taskId,
     parentPid:process.pid,
+    cleanupDeadlineMs: startedAt+timeoutMs,
     deadlineMs: startedAt+timeoutMs-Math.min(500,timeoutMs/10),
     modelCapacity: options.modelCapacity,
     numericVerification: options.numericVerification === true,
+    trustedAppId: options.trustedAppId,
     hostToolAvailable: typeof options.executeHostTool === 'function',
     trustedResourceUrls: options.trustedResourceUrls,
     result: options.result,

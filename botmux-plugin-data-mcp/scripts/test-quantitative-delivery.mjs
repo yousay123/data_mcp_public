@@ -2,7 +2,7 @@ import { COMPUTED_VALUE_PRINT_INSTRUCTION } from '../src/result-agent/verificati
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, existsSync, readdirSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required'
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
-let mode='good',calls=0,queryCalls=0;
+let mode='good',calls=0,queryCalls=0,currentGate=true;
 // Independent two-row decimal fixture; the script computes its sum at runtime.
 const columns=[{name:'date',type:'Date'},{name:'amount',type:'Decimal(20,2)'},{name:'private',type:'String'}];
 const source={status:'success',query_id:'q_numeric',row_count:2,truncated:false,columns,
@@ -24,7 +24,7 @@ const server=createServer(async(req,res)=>{
  if(req.url==='/query'){queryCalls++;res.end(JSON.stringify(source));return;}
  if(req.url==='/tokenize'){res.end(JSON.stringify({count:100,max_model_len:262144}));return;}
  calls++;const request=JSON.parse(body);assert(request.prompt.includes('generate the final user-facing Markdown as reply.md'));
- assert(!request.prompt.includes('Write the final quantitative candidate JSON'));assert(request.prompt.includes(COMPUTED_VALUE_PRINT_INSTRUCTION),'actual CLI task must carry the computed-value printing instruction');
+ assert(!request.prompt.includes('Write the final quantitative candidate JSON'));if(currentGate)assert(request.prompt.includes(COMPUTED_VALUE_PRINT_INSTRUCTION),'actual CLI task must carry the computed-value printing instruction');
  let reply='合计 5.30。结论保留。';let executionScript=calculation+'print(total)\nprint(ratio)\nprint(total/len(r))\nimport statistics\nvalues=[Decimal(x["amount"]) for x in r]\nprint(statistics.pstdev(values))\nprint((values[1]-values[0])/values[0])';
  if(mode==='computed')reply='合计 5.30。日均 2.65。标准差 0.55。环比 52.38%。结论保留。';
  if(mode==='wrong')reply='合计 0.53。结论保留。';
@@ -34,47 +34,62 @@ const server=createServer(async(req,res)=>{
  if(mode==='percent_good')reply='占比 39.62%。结论保留。';
  if(mode==='table')reply='| 中文表头 |\n| --- |\n| 5.30 |\n| 87654.32 |\n\n结论保留。';
  if(['file_only','retry_file'].includes(mode))executionScript=calculation+'Path("tmp/result.json").write_text(json.dumps({"total":str(total)}))\nprint("computed")';
+ if(mode==='helper_table')executionScript=calculation+'import dm_analysis as dm\ntext=dm.render_reply(rows=[{"group":"Synthetic","total":str(total),"share":format(ratio*100,".2f")+"%"}])\nPath("reply.md").write_text(text)';
+ if(mode==='sparse_table')reply='| 分组 | 数值 |\n| --- | --- |\n| Synthetic A | 5.30 |\n| Synthetic B | 87654.32 |\n| Synthetic C | 76543.21 |\n| 合计 | 5.30 |\n\n结论保留。';
  if(mode==='qualitative'){executionScript=undefined;reply='可能与结算节奏有关。请核实口径。';}
  if(mode==='empty')reply='';
- res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',replyFile:reply,executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
+ if(mode==='model_draft')reply='SYNTHETIC_DRAFT_ONLY 87654.32。结论保留。\n';
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:mode==='model_draft'?reply:'Prepared reply file.',...(['helper_table','model_draft'].includes(mode)?{}:{replyFile:reply}),executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
  `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT=http://127.0.0.1:${port}/tokenize`,
  'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1','DATA_MCP_RESULT_MODEL=synthetic',
  `DATA_MCP_RESULT_CLI_BIN=${installFakeNativeCli(root,`http://127.0.0.1:${port}/controller`)}`,
- 'DATA_MCP_RESULT_CLI_PYTHON=python3','DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef'].join('\n'),{mode:0o600});
+ `DATA_MCP_RESULT_CLI_PYTHON=${process.env.DATA_MCP_DIAGNOSTIC_TEST_PYTHON || 'python3'}`,'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef'].join('\n'),{mode:0o600});
 const fake=installFakeBotmux(root);
 const caller={requestUserOpenId:'ou_test',requestUserUnionId:'on_test',requestLarkAppId:'cli_synthetic',senderType:'user',turnId:'om_numeric',hostCapabilities:['result_delivery_receipt_only_v1']};
-async function run(name='deliver_query_result_for_user'){
- const child=spawn(process.execPath,[join(plugin,'dist/mcp/server.js')],{cwd:plugin,env:fake.env({BOTMUX_PLUGIN_HOME:home,KSHER_AGENT_DATA_MCP_ENV_FILE:envfile,
- DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_RUN_QUERY_ENDPOINT:`http://127.0.0.1:${port}/query`,DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID:'cli_synthetic'}),stdio:['pipe','pipe','pipe']});
+const replies=[];
+async function run(name='deliver_query_result_for_user',gate=true,pluginHome=home){
+ currentGate=gate;
+ const child=spawn(process.execPath,[join(plugin,'dist/mcp/server.js')],{cwd:plugin,env:fake.env({BOTMUX_PLUGIN_HOME:pluginHome,KSHER_AGENT_DATA_MCP_ENV_FILE:envfile,
+ DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_RUN_QUERY_ENDPOINT:`http://127.0.0.1:${port}/query`,DATA_MCP_RESULT_DELIVERY_READ_POLICY:'receipt-only',DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID:gate?'cli_synthetic':''}),stdio:['pipe','pipe','pipe']});
  let out='',err='';child.stdout.on('data',c=>out+=c);child.stderr.on('data',c=>err+=c);
  const done=new Promise((resolve,reject)=>{child.once('error',reject);child.once('close',code=>{try{assert.equal(code,0);assert(!err.includes(sentinel));resolve(out.trim().split('\n').map(JSON.parse));}catch(e){reject(e);}})});
  child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{query_plan_id:'qplan_synthetic',sql:'SELECT fixture',question:'查看合成结果',requested_outputs:['analysis']},_meta:{botmuxTrustedCaller:caller}}})+'\n');
- return (await done)[0];
+ const reply=(await done)[0];replies.push(JSON.stringify(reply));return reply;
 }
 try{
- for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','qualitative','empty','cli_crash']){
+ for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','helper_table','sparse_table','model_draft','qualitative','empty','cli_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
   if(mode==='cli_crash')assert(delivery.markdown.includes('错误编号'));
-  else if(['wrong','no_execution','foreign_execution','percent_bad'].includes(mode)){
+  else if(['wrong','no_execution','foreign_execution','percent_bad','model_draft'].includes(mode)){
    assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(delivery.markdown.includes('结论保留'));assert(!delivery.markdown.includes('错误编号'));
-   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':mode==='model_draft'?'87654.32':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
   }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
   else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
+  else if(mode==='helper_table'){assert(delivery.markdown.includes('39.62%'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('部分数字'));}
+  else if(mode==='sparse_table'){assert(delivery.markdown.includes('此表数字未能核验，已省略'));assert(!delivery.markdown.includes('| 分组 |'));assert(delivery.markdown.includes('结论保留'));}
   else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
   else if(mode==='empty'){assert(delivery.markdown.includes('分析未能完成'));assert(delivery.markdown.includes('2.10'));}
   else { assert(delivery.markdown.includes('5.30'),mode);if(mode==='computed')for(const token of ['2.65','0.55','52.38%'])assert(delivery.markdown.includes(token),token); }
+  if(['wrong','model_draft'].includes(mode)){
+   const trace=readFileSync(join(home,'active-results-v1','audit.jsonl'),'utf8').trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean).at(-1);
+   const draftPath=join(home,'active-results-v1','numeric-task-debug',trace.numericDiagnosticId,'draft.md');
+   const original=readFileSync(draftPath,'utf8');
+   assert.equal(original,mode==='wrong'?'合计 0.53。结论保留。':'SYNTHETIC_DRAFT_ONLY 87654.32。结论保留。\n');
+   assert.equal(lstatSync(draftPath).mode&0o777,0o600);
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':'87654.32'),'private draft never supplies numeric evidence');
+  }
   assert(!delivery.markdown.includes('未能采集'));assert(!delivery.markdown.includes('failed_command'));
   assert.equal(queryCalls-before,1);assert.equal(calls,1,'no syntax/content rewrite or additional model round');
  }
  mode='good';const before=queryCalls;const continued=await run('continue_query_result_for_user');
  assert(continued.result._meta.botmuxHostDelivery.markdown.includes('5.30'));assert.equal(queryCalls,before,'follow-up uses its locked source');
  const auditPath=join(home,'active-results-v1','audit.jsonl');assert(existsSync(auditPath));
- const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));
+ const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));assert(!raw.includes('SYNTHETIC_DRAFT_ONLY'));assert(!replies.some(text=>text.includes('SYNTHETIC_DRAFT_ONLY')));
  const traces=raw.trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean);
  assert(traces.some(e=>e.numericExecutionCommands>0));assert(traces.some(e=>e.numericExecutionFiles>0));assert(traces.some(e=>e.numericOmittedCount>0));
  const failedFileTraces=traces.filter(e=>e.numericFileEvidenceSkipReasons?.includes('failed_command'));
@@ -84,6 +99,23 @@ try{
  assert(traces.filter(e=>e.numericOmittedTypes).every(e=>Object.keys(e.numericOmittedTypes).sort().join(',')==='amount,count,other,percentage'
   && Object.values(e.numericOmittedTypes).every(n=>Number.isSafeInteger(n)&&n>=0)
   && Object.values(e.numericOmittedTypes).reduce((a,b)=>a+b,0)===(e.numericOmittedCount??0)));
+ const diagnosticRoot=join(home,'active-results-v1','numeric-task-debug');assert(existsSync(diagnosticRoot));
+ const ids=traces.map(e=>e.numericDiagnosticId).filter(Boolean);assert(ids.length>0);
+ for(const id of ids){
+  assert.match(id,/^[a-f0-9]{32}$/);assert(!replies.some(text=>text.includes(id)),'diagnostic id stays in audit, not result receipts or delivery');
+  const path=join(diagnosticRoot,id);assert(existsSync(path));assert.equal(lstatSync(path).mode&0o777,0o700);
+  assert(existsSync(join(path,'commands.json')));assert(existsSync(join(path,'tmp')));
+  assert(!existsSync(join(path,'reply.md')));assert(!existsSync(join(path,'input.json')));assert(!existsSync(join(path,'outputs')));
+ }
+ const failedArchive=traces.find(e=>e.numericStatus==='failed'&&e.numericDiagnosticId);assert(failedArchive);assert.equal(JSON.parse(readFileSync(join(diagnosticRoot,failedArchive.numericDiagnosticId,'meta.json'),'utf8')).partial,true,'failed/interrupted tasks never claim complete logs');
+ assert(readdirSync(diagnosticRoot).filter(x=>/^[a-f0-9]{32}$/.test(x)).length<=20);
  assert(traces.filter(e=>e.numericSourceAudit).every(e=>e.numericSourceAudit.kinds.every(kind=>['source','execution'].includes(kind))));
+ for(const id of readdirSync(diagnosticRoot).filter(x=>/^[a-f0-9]{32}$/.test(x))){
+  const path=join(diagnosticRoot,id,'meta.json'),meta=JSON.parse(readFileSync(path,'utf8'));meta.createdAt=Date.now()-25*60*60*1000;writeFileSync(path,JSON.stringify(meta),{mode:0o600});
+ }
+ const queriesBeforeRestart=queryCalls;await run('unknown_synthetic_tool',false,home);
+ assert.equal(queryCalls,queriesBeforeRestart);assert.equal(readdirSync(diagnosticRoot).filter(x=>/^[a-f0-9]{32}$/.test(x)).length,0,'fresh MCP startup with gate off expires old diagnostics without a query');
+ const offHome=join(root,'off-plugin');mode='good';await run('deliver_query_result_for_user',false,offHome);
+ assert(!existsSync(join(offHome,'active-results-v1','numeric-task-debug')),'actual ungated worker never retains diagnostics');
  console.log('numeric MCP: actual Python stdout/file provenance, partial body/table/percent checks, one draft/query, protected receipt and persistent audit isolation passed');
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

@@ -1,6 +1,6 @@
 // Task-private evidence from trusted CLI events, never assistant text/arguments.
 // Numeric values/output content are neither persisted nor returned to the outer model.
-export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs: [] }), maxBytes = 32 * 1024 * 1024 } = {}) {
+export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs: [] }), maxBytes = 32 * 1024 * 1024, onCommand } = {}) {
   const pending = new Set(), writes = new Set(), finished = new Set(), writtenPaths = new Set(), outputs = [], fileSkipReasons = new Set();
   let bytes = 0, incomplete = false, commands = 0, localCommands = 0, files = 0, failed = false, unknownWrites = false, finalized = false, baseline;
   try { baseline = snapshot(); incomplete ||= baseline.incomplete === true; if (baseline.incomplete) fileSkipReasons.add('snapshot_incomplete'); } catch { incomplete = true; fileSkipReasons.add('snapshot_unavailable'); }
@@ -10,14 +10,17 @@ export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs
     if (bytes + size > maxBytes) { incomplete = true; return false; }
     bytes += size; outputs.push(text); return true;
   };
+  const observe = event => { try { onCommand?.(event); } catch {} };
   return {
-    start(id) {
+    start(id, command) {
       if (finalized || typeof id !== 'string' || !id || pending.has(id) || finished.has(id)) return;
       pending.add(id);
+      observe({ phase: 'start', id, command });
     },
-    complete(id, { success, output, outputComplete = true } = {}) {
+    complete(id, { success, output, outputComplete = true, exitCode, stderr, combined = false } = {}) {
       if (finalized || !pending.delete(id) || finished.has(id)) return;
       finished.add(id);
+      observe({ phase: 'complete', id, success, output, exitCode, stderr, combined });
       localCommands++;
       if (!success) { failed = true; return; }
       commands++; incomplete ||= !outputComplete; collect(output);

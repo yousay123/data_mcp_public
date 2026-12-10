@@ -1,3 +1,4 @@
+import { createTaskDiagnostics } from './task-diagnostics.js';
 import { createExecutionSources } from './execution-sources.js';
 import { snapshotExecutionFiles } from './execution-files.js';
 import { verifyQuantitativeCandidate } from './quantitative-verification.js';
@@ -84,9 +85,19 @@ export async function runNativeResultTask(options) {
   };
   const stop=()=>{if(stopHandler)stopHandler();else release();};
   active.add(stop);
-  let succeeded = false;
-  try{const result = await runNativeResultTaskImpl(options,{root,track:fd=>{fds.add(fd);return fd;},release,setStop:handler=>{stopHandler=handler;}});succeeded=true;return result;}
-  finally{stop();release(succeeded && options.deferCleanup === true);active.delete(stop);}
+  const diagnostics = createTaskDiagnostics({ ...options, deadlineMs: options.config.deadlineMs });
+  let succeeded = false, result, error, diagnosticId;
+  try{result = await runNativeResultTaskImpl(options,{root,track:fd=>{fds.add(fd);return fd;},release,setStop:handler=>{stopHandler=handler;},
+    observeCommand:event=>diagnostics?.observe(event), observeDraft:text=>diagnostics?.draft(text), retain:(fd,interrupted)=>{ diagnosticId ||= diagnostics?.finish(fd,{interrupted}); }});succeeded=true;return result;}
+  catch(issue){ error=issue; throw issue; }
+  finally{
+    stop();
+    if(diagnosticId){
+      if(result) result.audit={...result.audit,numericDiagnosticId:diagnosticId};
+      else if(error) error.resultAgentAudit={...error.resultAgentAudit,numericStatus:error.resultAgentAudit?.numericStatus||'failed',numericDiagnosticId:diagnosticId};
+    }
+    release(succeeded && options.deferCleanup === true);active.delete(stop);
+  }
 }
 
 /** Program-only recovery over a frozen source and the initial private draft.
@@ -156,7 +167,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
   const messageFd = lifetime.track(openSync(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
   const outbound = privateDirectory(resolve(pluginHome, 'outbound'));
   const outboundFd = lifetime.track(openSync(outbound, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW));
-  const executionSources = options.numericVerification ? createExecutionSources({ snapshot: (previous, writtenPaths) => snapshotExecutionFiles({ temporaryFd, rootFd: messageFd, root, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs }, previous, writtenPaths) }) : undefined;
+  const executionSources = options.numericVerification ? createExecutionSources({ onCommand:lifetime.observeCommand, snapshot: (previous, writtenPaths) => snapshotExecutionFiles({ temporaryFd, rootFd: messageFd, root, python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON') || 'python3', deadlineMs: config.deadlineMs }, previous, writtenPaths) }) : undefined;
   const key = randomBytes(32).toString('base64url');
   const upstreamRequests = new Set();
   const providerFinishes = new Set();
@@ -319,6 +330,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     failTurn(fail('stopped'));
     if (!settled) for (const path of staged) try { rmSync(path); } catch {}
     audit.analysisHelperUsage = readAnalysisHelperUsage(helperAuditFd);
+    lifetime.retain(temporaryFd,!settled);
     lifetime.release(settled && options.deferCleanup === true);
   }
   lifetime.setStop(stop);
@@ -470,9 +482,9 @@ async function runNativeResultTaskImpl(options,lifetime) {
           if (message.method === 'item/completed') executionSources.fileChange(item.id, 'complete', item.changes?.map(change => change.path));
         }
         if (item?.type === 'commandExecution') {
-          if (message.method === 'item/started') executionSources.start(item.id);
+          if (message.method === 'item/started') executionSources.start(item.id, item.command);
           if (message.method === 'item/completed') executionSources.complete(item.id, {
-            success: item.status === 'completed' && item.exitCode === 0, output: item.aggregatedOutput });
+            success: item.status === 'completed' && item.exitCode === 0, output: item.aggregatedOutput, exitCode:item.exitCode, combined:true });
         }
       }
 
@@ -564,6 +576,8 @@ async function runNativeResultTaskImpl(options,lifetime) {
       rmSync(path);
     }
     if (typeof finalText !== 'string' || (!options.numericVerification && !finalText.trim()) || finalText.length > MAX_TEXT) throw fail('invalid_reply');
+    // Keep the pre-verification draft privately; it never becomes numeric evidence.
+    lifetime.observeDraft(finalText);
     const narrativeText=markdown=>markdown.replace(/```(?:vega-lite|vegalite)[ \t]*\r?\n([\s\S]*?)\n```/gu,(block,body)=>{
       let spec;try{spec=JSON.parse(body);}catch{return block;}
       if(spec&&typeof spec==='object'&&!Array.isArray(spec)&&typeof spec.$schema==='string'

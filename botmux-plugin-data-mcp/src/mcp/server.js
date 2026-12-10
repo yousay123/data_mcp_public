@@ -1,3 +1,4 @@
+import { startTaskDiagnosticCleanup } from '../result-agent/task-diagnostics.js';
 import { safeQuantitativeAudit } from '../result-agent/quantitative-audit.js';
 import { quantitativePolicyEnabled, assertQuantitativeSeal, appendQuantitativeStorageNotice } from '../result-agent/quantitative-verification.js';
 import { privateToolForCurrentCall, runPrivateToolCall, cancelPrivateToolCall } from './private-lark-tools.js';
@@ -300,6 +301,9 @@ const hostRuntimeConfig = Object.freeze({
   testProfileSelected: false,
   value: configValue,
 });
+// Expire an existing TEST diagnostic store even after restart with the write gate off.
+// This never creates an off-path store or grants any task permission to retain data.
+if(nonBlankProcessEnv('BOTMUX_PLUGIN_HOME')) startTaskDiagnosticCleanup({pluginHome:nonBlankProcessEnv('BOTMUX_PLUGIN_HOME'),runtimeConfig:hostRuntimeConfig,numericVerification:false});
 
 function enabledDatasourceIds() {
   const configured = configValue('DATA_MCP_ENABLED_DATASOURCES') || 'tchouse-c';
@@ -686,6 +690,7 @@ async function runResultAgent(result, args, runtimeConfig, timeoutMs, modelCapac
   const numericVerification = quantitativePolicyEnabled({ protectedResult: turnContext?.protected, appId: turnContext?.appId, runtimeConfig });
   const authored = await runIsolatedResultAgent({
     numericVerification,
+    trustedAppId: turnContext?.appId,
     result,
     question: toolPolicy?.blocked ? `${originalQuestion}\n\n宿主恢复约束：此前外部写入的副作用仍未确认。可信只读调用和本地分析/文件可继续。外部写入必须经过现有受控工具的身份、资源目标和意图核验；未知或已执行的同一请求不得重放。所需安全凭证或通道缺失则停止。不由模型换 ID 或清除旧未决。按本轮实际 ACK 报告完成或缺项，并单独保留旧外部操作未知；整体 degraded 不代表本轮所有产物失败。` : originalQuestion,
     trustedResourceUrls: registered?.url ? [registered.url] : [],
