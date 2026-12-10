@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSy
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { userFailureMarkdown } from './user-failure-delivery.js';
+import { isBoundScheduleCaller } from './scheduled-caller.js';
 
 const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -98,8 +99,8 @@ export async function prepareQueryExcelExport({ caller, args, sessionId, pluginH
   args = args ? { ...args } : args;
   const failure = (code, message) => ({ content: [{ type: 'text', text: JSON.stringify({ status: 'failed', error_code: code, message }) }] });
   const agentHandoff = handoff === 'agent';
-  const scheduled = agentHandoff && caller?.callerSource === 'schedule_creator'
-    && ['user', 'bot'].includes(caller.senderType)
+  const scheduled = isBoundScheduleCaller(caller)
+    && (!agentHandoff || ['user', 'bot'].includes(caller.senderType))
     && typeof caller.taskId === 'string' && /^[A-Za-z0-9_-]{1,200}$/.test(caller.taskId)
     && typeof caller.turnId === 'string' && caller.turnId.startsWith(`schedule:${caller.taskId}:`)
     && caller.turnId.length > `schedule:${caller.taskId}:`.length && caller.turnId.length <= 400;

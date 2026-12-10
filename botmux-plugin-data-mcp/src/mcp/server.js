@@ -18,6 +18,7 @@ import { RESULT_PREPARATION_BUDGET_MS, RESULT_TOOL_TIMEOUT_MS } from '../result-
 import { safePlanningAudit, safeCompressionOutcome } from './planning-audit.js';
 import { safeCompletenessFailure, normalizeResultRequirements, resultRequirementsSchema } from '../result-agent/result-requirements.js';
 import { useProtectedHostDelivery, prepareHostResultDelivery } from './host-result-delivery.js';
+import { isBoundScheduleCaller } from './scheduled-caller.js';
 import { renderQueryContext } from '../result-agent/query-context.js';
 import { createInterface } from 'node:readline';
 import { existsSync, lstatSync, realpathSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
@@ -356,7 +357,7 @@ function resultStoreFor(caller) {
 function activeResultIdentity(caller) {
   const sessionId = nonBlankProcessEnv('BOTMUX_SESSION_ID');
   if (
-    caller.senderType !== 'user'
+    !isTrustedHumanOrSchedule(caller) || scheduleTurnBindingIssue(caller)
     || !caller.requestUserUnionId
     || !caller.requestLarkAppId
     || !sessionId
@@ -429,11 +430,9 @@ function isTrustedHumanOrSchedule(caller) {
 function scheduleTurnBindingIssue(caller) {
   const scheduleSource = caller.callerSource === 'schedule_creator';
   const turnId = typeof caller.turnId === 'string' ? caller.turnId : '';
-  const taskId = typeof caller.taskId === 'string' ? caller.taskId : '';
 
   if (scheduleSource) {
-    const scheduledTurn = /^schedule:([^:]+):(.+)$/.exec(turnId);
-    if (!taskId || !scheduledTurn || scheduledTurn[1] !== taskId) {
+    if (!isBoundScheduleCaller(caller)) {
       return {
         status: 'validation_error',
         result_class: 'policy_error',
@@ -1027,7 +1026,7 @@ async function deliverQueryResult(caller, args, runtimeConfig) {
   let reservedGeneration;
   let previousRevision;
   const reservedRevision = () => ({ version: reservedVersion, generationId: reservedGeneration });
-  if (caller.senderType === 'user') {
+  if (isTrustedHumanOrSchedule(caller)) {
     try {
       identity = activeResultIdentity(caller);
       store = resultStoreFor(caller);

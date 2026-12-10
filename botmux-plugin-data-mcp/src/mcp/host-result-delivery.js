@@ -1,4 +1,5 @@
 import { DirectReplyError, assertOutboundFile, prepareCardText } from './direct-lark-reply.js';
+import { isBoundScheduleCaller } from './scheduled-caller.js';
 const CAPABILITY = 'result_delivery_receipt_only_v1';
 
 /** Old unprotected bots retain their current delivery contract. Receipt-only
@@ -11,9 +12,10 @@ export function useProtectedHostDelivery(caller, policy = '') {
 }
 
 export function prepareHostResultDelivery(caller, delivery, pluginHome) {
-  if (caller?.source !== 'gateway_meta' || caller?.senderType !== 'user' || caller.callerSource || caller.taskId
+  const human = caller?.senderType === 'user' && !caller.callerSource && !caller.taskId
+    && /^om_[A-Za-z0-9_-]{3,200}$/.test(caller.turnId || '');
+  if (caller?.source !== 'gateway_meta' || !(human || isBoundScheduleCaller(caller))
     || !/^cli_[A-Za-z0-9_-]{3,200}$/.test(caller.requestLarkAppId || '')
-    || !/^om_[A-Za-z0-9_-]{3,200}$/.test(caller.turnId || '')
     || typeof caller.requestUserUnionId !== 'string' || !caller.requestUserUnionId.startsWith('on_')
     || !useProtectedHostDelivery(caller, 'receipt-only')) throw new DirectReplyError('direct_reply_identity_rejected');
   if (!/^data-(?:result(?:-error)?|followup)-[a-f0-9-]{36}$/.test(delivery?.deliveryId || '')) throw new DirectReplyError('invalid_host_delivery_id');
