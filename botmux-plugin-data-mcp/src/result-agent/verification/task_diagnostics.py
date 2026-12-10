@@ -3,7 +3,6 @@ import fcntl
 import json
 import os
 import re
-import shutil
 import stat
 import sys
 
@@ -14,36 +13,62 @@ MAX_ENTRIES = 2048
 ID = re.compile(r'[a-f0-9]{32}')
 
 
-def remove(name):
-    info = os.stat(name, dir_fd=3, follow_symlinks=False)
-    if stat.S_ISDIR(info.st_mode): shutil.rmtree(name, dir_fd=3)
-    else: os.unlink(name, dir_fd=3)
+def remove(name, parent=3, expected=None):
+    """Descriptor-relative deletion compatible with Python 3.9; never follow links."""
+    if not isinstance(name, str) or name in ('', '.', '..') or '/' in name:
+        raise ValueError()
+    try: info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError: return
+    if expected is not None and (info.st_dev, info.st_ino) != expected:
+        raise OSError('directory_changed')
+    if not stat.S_ISDIR(info.st_mode):
+        os.unlink(name, dir_fd=parent)
+        return
+    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        opened = os.fstat(child)
+        identity = lambda s: (s.st_dev, s.st_ino)
+        if identity(info) != identity(opened): raise OSError('directory_changed')
+        for entry in os.listdir(child): remove(entry, child)
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISDIR(current.st_mode) or identity(current) != identity(opened):
+            raise OSError('directory_changed')
+        os.rmdir(name, dir_fd=parent)
+    finally: os.close(child)
 
 
-def prune(now, reserve=0, keep=None):
+def prune(now, reserve=0, keep=None, parent=3):
     entries = []
-    for name in os.listdir(3):
+    for name in os.listdir(parent):
         if name == keep: continue
         if name.startswith('.pending-'):
-            remove(name)  # Lock owns all writers; recover interrupted copies.
+            remove(name, parent)  # Lock owns all writers; recover interrupted copies.
         elif ID.fullmatch(name):
+            try: info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError: continue
+            expected = (info.st_dev, info.st_ino)
             try:
-                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=3)
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
                 try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino) != expected: raise OSError('directory_changed')
                     meta = os.open('meta.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                     try:
                         metadata = json.loads(os.read(meta, 4096))
                         created, ordinal = metadata['createdAt'], metadata['ordinal']
                     finally: os.close(meta)
                 finally: os.close(fd)
-                if type(created) is not int or type(ordinal) is not int or ordinal < 1 or now - created >= TTL_MS:
-                    remove(name)
-                else: entries.append((ordinal, created, name))
             except (OSError, ValueError, KeyError, TypeError):
-                remove(name)
+                remove(name, parent, expected)
+                continue
+            # Deletion errors must not be retried against a replacement inode.
+            if type(created) is not int or type(ordinal) is not int or ordinal < 1 or now - created >= TTL_MS:
+                remove(name, parent, expected)
+            else: entries.append((ordinal, created, name, expected))
     entries.sort()
     while len(entries) > MAX_TASKS - reserve:
-        remove(entries.pop(0)[2])
+        _, _, name, expected = entries.pop(0)
+        remove(name, parent, expected)
     return max((entry[0] for entry in entries), default=0)
 
 

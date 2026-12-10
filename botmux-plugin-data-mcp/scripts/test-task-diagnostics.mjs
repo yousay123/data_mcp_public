@@ -7,11 +7,12 @@ import { join } from 'node:path';
 import { createTaskDiagnostics, startTaskDiagnosticCleanup, sweepTaskDiagnostics } from '../src/result-agent/task-diagnostics.js';
 import { createExecutionSources } from '../src/result-agent/execution-sources.js';
 import { safeQuantitativeAudit } from '../src/result-agent/quantitative-audit.js';
+const python=process.env.DATA_MCP_DIAGNOSTIC_TEST_PYTHON || 'python3';
 const root=mkdtempSync(join(tmpdir(),'numeric-debug-')),tmp=join(root,'tmp');mkdirSync(tmp);
 const fd=openSync(tmp,'r');const parent=join(root,'plugin');
 let gate='cli_synthetic';
 const options={pluginHome:parent,numericVerification:true,trustedAppId:'cli_synthetic',deadlineMs:Date.now()+60000,
- runtimeConfig:{value:key=>key==='DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID'?gate:undefined}};
+ runtimeConfig:{value:key=>key==='DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID'?gate:key==='DATA_MCP_RESULT_CLI_PYTHON'?python:undefined}};
 const archive=join(parent,'active-results-v1','numeric-task-debug');
 try{
  for(const extra of [{numericVerification:false},{trustedAppId:'cli_other'},{runtimeConfig:{value:()=>undefined}}]){
@@ -52,7 +53,7 @@ try{
  const expired=createTaskDiagnostics({...options,deadlineMs:Date.now()-1,cleanupDeadlineMs:Date.now()+500});assert(expired.finish(fd),'a business timeout can retain diagnostics within the existing parent cleanup allowance');
  // Exercise lock-serialized completion order independently from wall clock/id order.
  const archiveFd=openSync(archive,'r'),program=fileURLToPath(new URL('../src/result-agent/verification/task_diagnostics.py',import.meta.url));
- const capture=(id,now)=>JSON.parse(execFileSync('python3',['-E','-s','-B',program],{encoding:'utf8',timeout:1000,
+ const capture=(id,now)=>JSON.parse(execFileSync(python,['-E','-s','-B',program],{encoding:'utf8',timeout:1000,
   input:JSON.stringify({op:'capture',id,now,commands:[]}),stdio:['pipe','pipe','pipe',archiveFd,fd]})).id;
  try{
   const clock=Date.now(),newer='e'.repeat(32),older='d'.repeat(32);
