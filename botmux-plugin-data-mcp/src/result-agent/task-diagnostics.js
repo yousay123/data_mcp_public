@@ -8,6 +8,7 @@ import { quantitativePolicyEnabled } from './quantitative-verification.js';
 const program = fileURLToPath(new URL('../result-agent/verification/task_diagnostics.py', import.meta.url));
 const timers = new Map();
 const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_FIELD_BYTES = 64 * 1024;
 
 export function taskDiagnosticsEnabled(options) {
   return quantitativePolicyEnabled({ protectedResult: options.numericVerification,
@@ -69,9 +70,13 @@ export function createTaskDiagnostics(options) {
   let bytes = 0, partial = false, done = false, draft;
   const string = value => {
     if (typeof value !== 'string') return null;
-    const size = Buffer.byteLength(value);
-    if (bytes + size > MAX_BYTES) { partial = true; return null; }
-    bytes += size; return value;
+    const data = Buffer.from(value), available = Math.min(MAX_FIELD_BYTES, MAX_BYTES - bytes);
+    let end = Math.min(data.length, available);
+    if (end < data.length) {
+      partial = true;
+      while (end > 0 && (data[end] & 0xc0) === 0x80) end--;
+    }
+    bytes += end; return data.subarray(0, end).toString('utf8');
   };
   return {
     draft(text) {
@@ -91,7 +96,7 @@ export function createTaskDiagnostics(options) {
         pending.delete(event.id);
         Object.assign(record, { status: event.success ? 'success' : 'failed',
           exitCode: Number.isSafeInteger(event.exitCode) ? event.exitCode : event.success ? 0 : null,
-          ...(event.combined ? { combinedOutput: string(event.output) } : { stdout: string(event.output), stderr: string(event.stderr) }) });
+          ...(event.combined ? { combinedOutput: string(event.output) } : { stdout: string(event.output), stderr: string(event.stderr), combinedOutput: string(event.diagnosticOutput) }) });
       }
     },
     finish(temporaryFd, { interrupted = false } = {}) {
