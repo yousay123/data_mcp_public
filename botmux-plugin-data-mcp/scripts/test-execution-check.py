@@ -191,6 +191,29 @@ class NumericExecutionCheck(unittest.TestCase):
                         self.assertEqual(result['omitted_types']['count' if unit in ['笔', '单'] else 'other'], 1)
         self.assertEqual(check('数量 123.45K。')['omitted_types']['other'], 1)
 
+    def test_tables_with_more_than_half_unmatched_data_rows_are_omitted(self):
+        def table(values, total='合计'):
+            return '| 分组 | 数值 |\n| --- | --- |\n' + '\n'.join(f'| Synthetic {i} | {value} |' for i, value in enumerate(values)) + f'\n| **{total}** | 2.14 |'
+        text = '表前结论。\n\n' + table(['2.14', '87654.32', '76543.21']) + '\n\n表后结论。'
+        checked = check(text)
+        self.assertIn('此表数字未能核验，已省略', checked['markdown'])
+        self.assertNotIn('| 分组 |', checked['markdown'])
+        self.assertNotIn('Synthetic', checked['markdown'])
+        self.assertIn('表前结论', checked['markdown'])
+        self.assertIn('表后结论', checked['markdown'])
+        self.assertEqual(checked['omitted_count'], 2)
+        # Exactly half is still a partial table; totals never dilute the ratio.
+        for total in ['合计', '总计', 'Total', 'Grand Total']:
+            kept = check(table(['2.14', '87654.32'], total))['markdown']
+            self.assertIn('| 分组 |', kept)
+            self.assertIn('| Synthetic 0 |', kept)
+            self.assertNotIn('| Synthetic 1 |', kept)
+            self.assertNotIn('此表数字', kept)
+        good = table(['2.14'])
+        both = check(table(['87654.32']) + '\n\n' + good)['markdown']
+        self.assertEqual(both.count('此表数字未能核验'), 1)
+        self.assertIn(good, both)
+
     def test_free_chart_protocol_preserved_without_parsing_configuration(self):
         chart='```vega-lite\n{"width":765,"data":{"values":[{"x":1,"y":2}]}}\n```'
         result=check('结论。\n'+chart)

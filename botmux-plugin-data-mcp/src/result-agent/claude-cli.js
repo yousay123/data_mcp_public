@@ -70,7 +70,7 @@ export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail
           const type = block.name === 'Bash' ? 'commandExecution' : ['Write', 'Edit'].includes(block.name) ? 'fileChange' : 'mcpToolCall';
           const item = { id: block.id, type, command: block.input?.command, filePath: block.input?.file_path, cwd: process.cwd() };
           tools.set(block.id, item); timing.item('item/started', item);
-          if (type === 'commandExecution') executionSources?.start(block.id);
+          if (type === 'commandExecution') executionSources?.start(block.id, item.command);
           if (type === 'fileChange') executionSources?.fileChange(block.id, 'start', [item.filePath]);
           if (block.name === 'Read' && /\.(png|jpg|jpeg|gif|webp)$/i.test(block.input?.file_path ?? '')) timing.imageToolRequested(block.id);
         }
@@ -84,7 +84,7 @@ export function attachClaudeProtocol(child, { model, taskId, timing, audit, fail
               // Generic tool-result prose may contain timing/exit metadata.
               // Only the CLI's structured stdout field grants numeric evidence.
               const output = typeof event.tool_use_result?.stdout === 'string' ? event.tool_use_result.stdout : undefined;
-              executionSources?.complete(block.tool_use_id, { success: !block.is_error, output, outputComplete: output !== undefined });
+              executionSources?.complete(block.tool_use_id, { success: !block.is_error, output, outputComplete: output !== undefined, stderr: event.tool_use_result?.stderr, exitCode:event.tool_use_result?.exit_code });
             }
             if (item.type === 'fileChange') executionSources?.fileChange(block.tool_use_id, 'complete', [item.filePath]);
             timing.item('item/completed', { ...item, status: block.is_error ? 'failed' : 'completed' }); tools.delete(block.tool_use_id);

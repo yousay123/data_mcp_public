@@ -12,7 +12,8 @@ const tempFd=openSync(join(root,'tmp'),'r'),rootFd=openSync(root,'r');
 try {
  for(const mode of ['stdout','file','failed','direct_write','unpaired','metadata']){
   const taskId='synthetic-session';
-  const evidence=createExecutionSources({snapshot:(previous,writtenPaths)=>snapshotExecutionFiles({temporaryFd:tempFd,rootFd,root,python:'python3',deadlineMs:Date.now()+10000},previous,writtenPaths)});
+  const commands=[];
+  const evidence=createExecutionSources({onCommand:event=>commands.push(event),snapshot:(previous,writtenPaths)=>snapshotExecutionFiles({temporaryFd:tempFd,rootFd,root,python:'python3',deadlineMs:Date.now()+10000},previous,writtenPaths)});
   const program=`
  const fs=require('fs'),cp=require('child_process');const mode=${JSON.stringify(mode)},session_id=${JSON.stringify(taskId)};
  const emit=x=>console.log(JSON.stringify({...x,session_id}));
@@ -32,6 +33,11 @@ try {
   const close=new Promise((r,j)=>{child.once('close',r);child.once('error',j);});
   let reply;const complete=new Promise((resolve,reject)=>attachClaudeProtocol(child,{model:'synthetic',taskId,audit:{},timing:{startTurn(){},endTurn(){},item(){},imageToolRequested(){}},fail:reject,complete:text=>{reply=text;resolve();},executionSources:evidence,maxBytes:100000,countBytes(){}}));
   await complete;await close;evidence.finish();
+  if(mode!=='unpaired'){
+   assert(commands.some(event=>event.phase==='start'&&event.command==='python synthetic calculation 87654.32'));
+   assert(commands.some(event=>event.phase==='complete'&&event.success===(mode!=='failed')));
+  }else assert.equal(commands.length,0);
+
   const envelope={manifest:{columns:['value']},rows:[{value:'9.87'}]};
   const checked=await verifyQuantitativeCandidate({candidate:reply,envelope,source:Buffer.from(JSON.stringify(envelope)),files:[],deadlineMs:Date.now()+10000,executionSources:evidence.read()});
   if(['stdout','file'].includes(mode)){assert(checked.markdown.includes('1.02'),mode);assert.equal(checked.audit.numericOmittedCount,0);}

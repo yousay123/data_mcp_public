@@ -37,6 +37,7 @@ export function safeQuantitativeAudit(value) {
   if (!statuses.has(value?.numericStatus)) return {};
   const numericSourceAudit = safeNumericSourceAudit(value.numericSourceAudit);
   return { numericStatus: value.numericStatus,
+    ...(typeof value.numericDiagnosticId === 'string' && /^[a-f0-9]{32}$/.test(value.numericDiagnosticId) ? {numericDiagnosticId:value.numericDiagnosticId} : {}),
     numericOmittedTypes: safeNumericOmittedTypes(value.numericOmittedTypes),
     numericFileEvidenceSkipReasons: safeFileEvidenceSkipReasons(value.numericFileEvidenceSkipReasons),
     ...(numericSourceAudit ? { numericSourceAudit } : {}),

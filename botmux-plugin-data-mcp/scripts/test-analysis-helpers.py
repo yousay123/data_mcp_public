@@ -1,5 +1,7 @@
 """Synthetic behavior checks; no service, result cache or model is accessed."""
 from copy import deepcopy
+from contextlib import redirect_stdout
+from io import StringIO
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -122,6 +124,17 @@ class Helpers(unittest.TestCase):
         self.assertNotIn('结论', rendered)
         self.assertNotIn('【实测】', dm.render_reply(rows=rows))
         self.assertEqual(dm.render_reply(rows=None), '')
+
+    def test_render_reply_echoes_exact_markdown_and_returns_it(self):
+        output = StringIO()
+        with redirect_stdout(output):
+            rendered = dm.render_reply(rows=[{'group': 'Synthetic A', 'share': '27.50%'}])
+        self.assertEqual(output.getvalue(), rendered + '\n')
+        self.assertIn('27.50%', rendered)
+        output = StringIO()
+        with redirect_stdout(output):
+            self.assertEqual(dm.render_reply(rows=None), '')
+        self.assertEqual(output.getvalue(), '')
 
     @unittest.skipUnless(hasattr(os, 'mkfifo'), 'FIFO is a POSIX case')
     def test_unread_fifo_audit_never_blocks_computation(self):

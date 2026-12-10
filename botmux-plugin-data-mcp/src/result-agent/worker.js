@@ -29,8 +29,10 @@ input.on('line', async line => {
     let exceptionHostname;
     const result = await runInternalResultAgent({
       parentPid:process.channel?request.parentPid:undefined,deadlineMs: request.deadlineMs,
+      cleanupDeadlineMs: request.cleanupDeadlineMs,
       taskId:request.taskId,
       numericVerification: request.numericVerification === true,
+      trustedAppId: request.trustedAppId,
       trustedResourceUrls: request.trustedResourceUrls,
       modelCapacity:request.modelCapacity,
       executeHostTool: request.hostToolAvailable && process.connected ? async invocation => {

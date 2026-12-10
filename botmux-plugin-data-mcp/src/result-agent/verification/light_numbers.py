@@ -57,17 +57,30 @@ def remove_omissions(text, preserved=()):
         r'(?<!`)(?P<ticks>`+)(?!`)[\s\S]*?(?<!`)(?P=ticks)(?!`)'
         r'|(?P<bold>(?<![\\*])\*\*(?!\*))', protect_bold, text, flags=re.M)
     lines, kept, at = text.splitlines(keepends=True), [], 0
-    table_rows = set()
+    table_rows, sparse_tables = set(), {}
     for index, line in enumerate(lines):
         cells = line.strip().strip('|').split('|')
         if index not in code_rows and index and '|' in line and '|' in lines[index - 1] and all(re.fullmatch(r'\s*:?-{3,}:?\s*', cell) for cell in cells):
             table_rows.update((index - 1, index))
             following = index + 1
+            data_rows = []
             while following < len(lines) and '|' in lines[following] and lines[following].strip():
                 table_rows.add(following)
+                data_rows.append(lines[following])
                 following += 1
+            def is_total(row):
+                first = row.strip().strip('|').split('|')[0].strip()
+                first = re.sub(r'\ufdd2.\ufdd3|[\*__`]', '', first).strip().casefold()
+                return first in ('合计', '总计', '总合计', '小计', 'total', 'grand total', 'subtotal')
+            data_rows = [row for row in data_rows if not is_total(row)]
+            if data_rows and sum(OMISSION in row for row in data_rows) * 2 > len(data_rows):
+                sparse_tables[index - 1] = following
     while at < len(lines):
         line = lines[at]
+        if at in sparse_tables:
+            kept.append('此表数字未能核验，已省略\n')
+            at = sparse_tables[at]
+            continue
         if at in code_rows:
             # Keep fence/code formatting verbatim. Unmatched numbers still
             # follow the existing source check; this is not an evidence bypass.

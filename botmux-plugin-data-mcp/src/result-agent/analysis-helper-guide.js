@@ -12,7 +12,7 @@ export const ANALYSIS_HELPER_GUIDE = [
   "import dm_analysis as dm",
   "figure = dm.chart([{'day': '2026-01-01', 'amount': '2.50'}, {'day': '2026-01-02', 'amount': '7.50'}], 'day', ['amount'], 'tmp/example.png', kind='line')",
   "```",
-  "render_reply(title='', rows=(), columns=None, ...): returns editable Markdown; no required sections or conclusions.",
+  "render_reply(title='', rows=(), columns=None, ...): returns editable Markdown and also prints the same Markdown to stdout for ordinary execution evidence; no required sections or conclusions.",
   "```python",
   "import dm_analysis as dm",
   "text = dm.render_reply(rows=[{'amount': '2.50'}], columns=['amount'])",
