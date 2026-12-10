@@ -1,5 +1,6 @@
 // Task-private evidence from trusted CLI events, never assistant text/arguments.
-// Numeric values/output content are neither persisted nor returned to the outer model.
+// Evidence is not persisted here or returned to the outer model. The optional
+// command observer feeds the separate app-gated private diagnostic collector.
 export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs: [] }), maxBytes = 32 * 1024 * 1024, onCommand } = {}) {
   const pending = new Set(), writes = new Set(), finished = new Set(), writtenPaths = new Set(), outputs = [], fileSkipReasons = new Set();
   let bytes = 0, incomplete = false, commands = 0, localCommands = 0, files = 0, failed = false, unknownWrites = false, finalized = false, baseline;
@@ -17,10 +18,10 @@ export function createExecutionSources({ snapshot = () => ({ hashes: {}, outputs
       pending.add(id);
       observe({ phase: 'start', id, command });
     },
-    complete(id, { success, output, outputComplete = true, exitCode, stderr, combined = false } = {}) {
+    complete(id, { success, output, outputComplete = true, exitCode, stderr, combined = false, diagnosticOutput } = {}) {
       if (finalized || !pending.delete(id) || finished.has(id)) return;
       finished.add(id);
-      observe({ phase: 'complete', id, success, output, exitCode, stderr, combined });
+      observe({ phase: 'complete', id, success, output, exitCode, stderr, combined, diagnosticOutput });
       localCommands++;
       if (!success) { failed = true; return; }
       commands++; incomplete ||= !outputComplete; collect(output);

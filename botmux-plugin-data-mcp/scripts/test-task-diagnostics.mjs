@@ -33,6 +33,7 @@ try{
  assert.deepEqual(readFileSync(join(path,'tmp','result.bin')),Buffer.from([0,2,4,6]));assert(!existsSync(join(path,'tmp','symlink.txt')));
  const records=JSON.parse(readFileSync(join(path,'commands.json'),'utf8'));
  assert.equal(records.length,3);assert.equal(records[0].command,'python synthetic.py');assert.equal(records[0].stderr,'synthetic stderr');assert.equal(records[1].exitCode,7);assert.equal(records[2].status,'unfinished');
+ assert.equal(records[1].stdout,'FAILED_OUTPUT_CANARY');assert.equal(records[1].stderr,'synthetic failure');
  assert(!JSON.stringify(records).includes('REPLAY_CANARY'));assert(!sources.read().outputs.includes('FAILED_OUTPUT_CANARY'));
  const modes=directory=>{assert.equal(lstatSync(directory).mode&0o777,0o700);for(const name of readdirSync(directory)){const item=join(directory,name),s=lstatSync(item);if(s.isDirectory())modes(item);else assert.equal(s.mode&0o777,0o600);}};
  modes(archive);
