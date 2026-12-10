@@ -1,4 +1,5 @@
 import { COMPUTED_VALUE_PRINT_INSTRUCTION } from '../src/result-agent/verification-guide.js';
+import { separateTableNotes } from '../src/result-agent/markdown-tables.js';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
@@ -10,6 +11,21 @@ import { installFakeNativeCli } from './test-native-fixture.mjs';
 import { installFakeBotmux } from './test-botmux-fixture.mjs';
 import { canonicalContext } from './test-result-context-fixture.mjs';
 if(process.env.BOTMUX_FENCED_RUN!=='1')throw new Error('fenced_runtime_required');
+// Independent synthetic table value follows the existing two-row Decimal sum.
+const syntheticTable='| SYNTHETIC |\n| --- |\n| 5.30 |';
+const syntheticNote='注：SYNTHETIC。';
+for(const [input,expected] of [
+ [syntheticTable+'\n'+syntheticNote,syntheticTable+'\n\n'+syntheticNote],
+ [syntheticTable+'\r\n\r\n'+syntheticNote,syntheticTable+'\r\n\r\n'+syntheticNote],
+ ...['```','~~~'].map(fence=>[fence+'markdown\n'+syntheticTable+'\n'+syntheticNote+'\n'+fence+'\n'+syntheticTable+'\n'+syntheticNote,
+  fence+'markdown\n'+syntheticTable+'\n'+syntheticNote+'\n'+fence+'\n'+syntheticTable+'\n\n'+syntheticNote]),
+ [syntheticTable+'\n\n'+syntheticTable+'\n'+syntheticNote,syntheticTable+'\n\n'+syntheticTable+'\n\n'+syntheticNote],
+ [syntheticTable+'\n'+syntheticTable,syntheticTable+'\n'+syntheticTable],
+ [syntheticTable.replaceAll('\n','\r\n')+'\r\n'+syntheticNote,syntheticTable.replaceAll('\n','\r\n')+'\r\n\r\n'+syntheticNote],
+]){
+ assert.equal(separateTableNotes(input),expected);
+ assert.equal(separateTableNotes(expected),expected,'table-note separation is idempotent');
+}
 const plugin=dirname(dirname(fileURLToPath(import.meta.url)));
 const root=mkdtempSync(join(tmpdir(),'numeric-delivery-')),home=join(root,'plugin'),envfile=join(root,'host.env');
 const sentinel='SYNTHETIC_PRIVATE_NUMERIC_CANARY';
@@ -45,7 +61,9 @@ const server=createServer(async(req,res)=>{
  if(mode==='qualitative'){executionScript=undefined;reply='可能与结算节奏有关。请核实口径。';}
  if(mode==='empty')reply='';
  if(mode==='model_draft')reply='SYNTHETIC_DRAFT_ONLY 87654.32。结论保留。\n';
- res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:mode==='model_draft'?reply:'Prepared reply file.',...(['helper_table','model_draft'].includes(mode)?{}:{replyFile:reply}),executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
+ if(['table_note','model_table_note'].includes(mode))reply=syntheticTable+'\n'+syntheticNote;
+ if(mode==='model_table_note')reply=syntheticTable+'\n注：87654.32 | SYNTHETIC。说明保留。';
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:['model_draft','model_table_note'].includes(mode)?reply:'Prepared reply file.',...(['helper_table','model_draft','model_table_note'].includes(mode)?{}:{replyFile:reply}),executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -66,7 +84,7 @@ async function run(name='deliver_query_result_for_user',gate=true,pluginHome=hom
  const reply=(await done)[0];replies.push(JSON.stringify(reply));return reply;
 }
 try{
- for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','helper_table','sparse_table','model_draft','qualitative','empty','cli_crash']){
+ for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','table_note','model_table_note','file_only','retry_file','retry_print','helper_table','sparse_table','model_draft','qualitative','empty','cli_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
@@ -76,6 +94,11 @@ try{
    assert(!delivery.markdown.includes(mode==='wrong'?'0.53':mode==='model_draft'?'87654.32':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
   }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
   else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
+  else if(mode==='table_note')assert(delivery.markdown.includes(syntheticTable+'\n\n'+syntheticNote),'reply file separates table notes before delivery');
+  else if(mode==='model_table_note'){
+   assert(delivery.markdown.includes(syntheticTable+'\n\n说明保留。'),'model note is checked as prose rather than discarded as a table row');
+   assert(!delivery.markdown.includes('87654.32'));
+  }
   else if(mode==='helper_table'){assert(delivery.markdown.includes('39.62%'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('部分数字'));}
   else if(mode==='sparse_table'){assert(delivery.markdown.includes('此表数字未能核验，已省略'));assert(!delivery.markdown.includes('| 分组 |'));assert(delivery.markdown.includes('结论保留'));}
   else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
@@ -121,7 +144,8 @@ try{
  }
  const queriesBeforeRestart=queryCalls;await run('unknown_synthetic_tool',false,home);
  assert.equal(queryCalls,queriesBeforeRestart);assert.equal(readdirSync(diagnosticRoot).filter(x=>/^[a-f0-9]{32}$/.test(x)).length,0,'fresh MCP startup with gate off expires old diagnostics without a query');
- const offHome=join(root,'off-plugin');mode='good';await run('deliver_query_result_for_user',false,offHome);
+ const offHome=join(root,'off-plugin');mode='table_note';const offReply=await run('deliver_query_result_for_user',false,offHome);
+ assert.equal(offReply.result._meta.botmuxHostDelivery.markdown,syntheticTable+'\n\n'+syntheticNote,'ungated delivery applies only the blank-line fix');
  assert(!existsSync(join(offHome,'active-results-v1','numeric-task-debug')),'actual ungated worker never retains diagnostics');
  console.log('numeric MCP: actual Python stdout/file provenance, partial body/table/percent checks, one draft/query, protected receipt and persistent audit isolation passed');
 }finally{server.closeAllConnections();await new Promise(r=>server.close(r));rmSync(root,{recursive:true,force:true});}

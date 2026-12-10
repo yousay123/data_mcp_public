@@ -2,6 +2,7 @@ import { createTaskDiagnostics } from './task-diagnostics.js';
 import { createExecutionSources } from './execution-sources.js';
 import { snapshotExecutionFiles } from './execution-files.js';
 import { verifyQuantitativeCandidate } from './quantitative-verification.js';
+import { separateTableNotes } from './markdown-tables.js';
 import { VERIFICATION_GUIDE } from './verification-guide.js';
 import { fileURLToPath } from 'node:url';
 import { ANALYSIS_HELPER_GUIDE } from './analysis-helper-guide.js';
@@ -578,6 +579,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     if (typeof finalText !== 'string' || (!options.numericVerification && !finalText.trim()) || finalText.length > MAX_TEXT) throw fail('invalid_reply');
     // Keep the pre-verification draft privately; it never becomes numeric evidence.
     lifetime.observeDraft(finalText);
+    finalText = separateTableNotes(finalText);
     const narrativeText=markdown=>markdown.replace(/```(?:vega-lite|vegalite)[ \t]*\r?\n([\s\S]*?)\n```/gu,(block,body)=>{
       let spec;try{spec=JSON.parse(body);}catch{return block;}
       if(spec&&typeof spec==='object'&&!Array.isArray(spec)&&typeof spec.$schema==='string'
