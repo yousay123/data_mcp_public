@@ -66,7 +66,7 @@ export function startTaskDiagnosticCleanup(options, { setTimer = setInterval, no
 export function createTaskDiagnostics(options) {
   if (!taskDiagnosticsEnabled(options)) return;
   const records = [], pending = new Map();
-  let bytes = 0, partial = false, done = false;
+  let bytes = 0, partial = false, done = false, draft;
   const string = value => {
     if (typeof value !== 'string') return null;
     const size = Buffer.byteLength(value);
@@ -74,6 +74,11 @@ export function createTaskDiagnostics(options) {
     bytes += size; return value;
   };
   return {
+    draft(text) {
+      if (done) return;
+      if (typeof text === 'string' && text.length <= 50000) draft = text;
+      else partial = true;
+    },
     observe(event) {
       if (done) return;
       if (event.phase === 'start') {
@@ -92,7 +97,7 @@ export function createTaskDiagnostics(options) {
     finish(temporaryFd, { interrupted = false } = {}) {
       if (done) return;
       done = true;
-      return invoke(options, { op: 'capture', now: Date.now(), id: randomBytes(16).toString('hex'), commands: records,
+      return invoke(options, { op: 'capture', now: Date.now(), id: randomBytes(16).toString('hex'), commands: records, draft,
         partial: interrupted || partial || pending.size > 0 }, temporaryFd);
     },
   };

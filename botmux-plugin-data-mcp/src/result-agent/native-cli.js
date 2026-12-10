@@ -88,7 +88,7 @@ export async function runNativeResultTask(options) {
   const diagnostics = createTaskDiagnostics({ ...options, deadlineMs: options.config.deadlineMs });
   let succeeded = false, result, error, diagnosticId;
   try{result = await runNativeResultTaskImpl(options,{root,track:fd=>{fds.add(fd);return fd;},release,setStop:handler=>{stopHandler=handler;},
-    observeCommand:event=>diagnostics?.observe(event), retain:(fd,interrupted)=>{ diagnosticId ||= diagnostics?.finish(fd,{interrupted}); }});succeeded=true;return result;}
+    observeCommand:event=>diagnostics?.observe(event), observeDraft:text=>diagnostics?.draft(text), retain:(fd,interrupted)=>{ diagnosticId ||= diagnostics?.finish(fd,{interrupted}); }});succeeded=true;return result;}
   catch(issue){ error=issue; throw issue; }
   finally{
     stop();
@@ -576,6 +576,8 @@ async function runNativeResultTaskImpl(options,lifetime) {
       rmSync(path);
     }
     if (typeof finalText !== 'string' || (!options.numericVerification && !finalText.trim()) || finalText.length > MAX_TEXT) throw fail('invalid_reply');
+    // Keep the pre-verification draft privately; it never becomes numeric evidence.
+    lifetime.observeDraft(finalText);
     const narrativeText=markdown=>markdown.replace(/```(?:vega-lite|vegalite)[ \t]*\r?\n([\s\S]*?)\n```/gu,(block,body)=>{
       let spec;try{spec=JSON.parse(body);}catch{return block;}
       if(spec&&typeof spec==='object'&&!Array.isArray(spec)&&typeof spec.$schema==='string'

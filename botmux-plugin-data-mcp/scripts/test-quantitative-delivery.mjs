@@ -38,7 +38,8 @@ const server=createServer(async(req,res)=>{
  if(mode==='sparse_table')reply='| 分组 | 数值 |\n| --- | --- |\n| Synthetic A | 5.30 |\n| Synthetic B | 87654.32 |\n| Synthetic C | 76543.21 |\n| 合计 | 5.30 |\n\n结论保留。';
  if(mode==='qualitative'){executionScript=undefined;reply='可能与结算节奏有关。请核实口径。';}
  if(mode==='empty')reply='';
- res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:'Prepared reply file.',...(mode==='helper_table'?{}:{replyFile:reply}),executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
+ if(mode==='model_draft')reply='SYNTHETIC_DRAFT_ONLY 87654.32。结论保留。\n';
+ res.end(JSON.stringify(mode==='cli_crash'?{fail:true}:{markdown:mode==='model_draft'?reply:'Prepared reply file.',...(['helper_table','model_draft'].includes(mode)?{}:{replyFile:reply}),executionScript,failedExecutionFirst:['retry_file','retry_print'].includes(mode),...(mode==='foreign_execution'?{executionTurnId:'different-synthetic-turn'}:{})}));
 });
 await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;
 writeFileSync(envfile,[`DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${port}/v1/chat/completions`,
@@ -59,14 +60,14 @@ async function run(name='deliver_query_result_for_user',gate=true,pluginHome=hom
  const reply=(await done)[0];replies.push(JSON.stringify(reply));return reply;
 }
 try{
- for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','helper_table','sparse_table','qualitative','empty','cli_crash']){
+ for(mode of ['good','computed','wrong','no_execution','foreign_execution','percent_bad','percent_good','table','file_only','retry_file','retry_print','helper_table','sparse_table','model_draft','qualitative','empty','cli_crash']){
   calls=0;const before=queryCalls;const result=await run();
   const visible=JSON.stringify(result.result.content);assert(!visible.includes(sentinel));assert(!visible.includes('5.30'));assert(!visible.includes(root));
   const delivery=result.result._meta?.botmuxHostDelivery;assert(delivery);
   if(mode==='cli_crash')assert(delivery.markdown.includes('错误编号'));
-  else if(['wrong','no_execution','foreign_execution','percent_bad'].includes(mode)){
+  else if(['wrong','no_execution','foreign_execution','percent_bad','model_draft'].includes(mode)){
    assert(delivery.markdown.includes('部分数字未能核验，已省略'));assert(delivery.markdown.includes('结论保留'));assert(!delivery.markdown.includes('错误编号'));
-   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':mode==='model_draft'?'87654.32':['no_execution','foreign_execution'].includes(mode)?'5.30':'0.3962'));
   }else if(mode==='percent_good')assert(delivery.markdown.includes('39.62%'));
   else if(mode==='table'){assert(delivery.markdown.includes('中文表头'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('87654.32'));}
   else if(mode==='helper_table'){assert(delivery.markdown.includes('39.62%'));assert(delivery.markdown.includes('5.30'));assert(!delivery.markdown.includes('部分数字'));}
@@ -74,13 +75,21 @@ try{
   else if(mode==='qualitative')assert(delivery.markdown.includes('可能与结算节奏有关'));
   else if(mode==='empty'){assert(delivery.markdown.includes('分析未能完成'));assert(delivery.markdown.includes('2.10'));}
   else { assert(delivery.markdown.includes('5.30'),mode);if(mode==='computed')for(const token of ['2.65','0.55','52.38%'])assert(delivery.markdown.includes(token),token); }
+  if(['wrong','model_draft'].includes(mode)){
+   const trace=readFileSync(join(home,'active-results-v1','audit.jsonl'),'utf8').trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean).at(-1);
+   const draftPath=join(home,'active-results-v1','numeric-task-debug',trace.numericDiagnosticId,'draft.md');
+   const original=readFileSync(draftPath,'utf8');
+   assert.equal(original,mode==='wrong'?'合计 0.53。结论保留。':'SYNTHETIC_DRAFT_ONLY 87654.32。结论保留。\n');
+   assert.equal(lstatSync(draftPath).mode&0o777,0o600);
+   assert(!delivery.markdown.includes(mode==='wrong'?'0.53':'87654.32'),'private draft never supplies numeric evidence');
+  }
   assert(!delivery.markdown.includes('未能采集'));assert(!delivery.markdown.includes('failed_command'));
   assert.equal(queryCalls-before,1);assert.equal(calls,1,'no syntax/content rewrite or additional model round');
  }
  mode='good';const before=queryCalls;const continued=await run('continue_query_result_for_user');
  assert(continued.result._meta.botmuxHostDelivery.markdown.includes('5.30'));assert.equal(queryCalls,before,'follow-up uses its locked source');
  const auditPath=join(home,'active-results-v1','audit.jsonl');assert(existsSync(auditPath));
- const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));
+ const raw=readFileSync(auditPath,'utf8');assert(!raw.includes(sentinel));assert(!raw.includes('print(total)'));assert(!raw.includes('5.30'));assert(!raw.includes('result.json'));assert(!raw.includes('SYNTHETIC_DRAFT_ONLY'));assert(!replies.some(text=>text.includes('SYNTHETIC_DRAFT_ONLY')));
  const traces=raw.trim().split('\n').map(JSON.parse).map(e=>e.numeric_verification).filter(Boolean);
  assert(traces.some(e=>e.numericExecutionCommands>0));assert(traces.some(e=>e.numericExecutionFiles>0));assert(traces.some(e=>e.numericOmittedCount>0));
  const failedFileTraces=traces.filter(e=>e.numericFileEvidenceSkipReasons?.includes('failed_command'));

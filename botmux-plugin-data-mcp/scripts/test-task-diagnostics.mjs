@@ -23,20 +23,21 @@ try{
  writeFileSync(join(tmp,'synthetic.py'),'print(13 * 19)');writeFileSync(join(tmp,'result.bin'),Buffer.from([0,2,4,6]));
  const outside=join(root,'outside.txt');writeFileSync(outside,'DO_NOT_RETAIN_OUTSIDE');symlinkSync(outside,join(tmp,'symlink.txt'));
  const debug=createTaskDiagnostics(options),sources=createExecutionSources({onCommand:event=>debug.observe(event)});
+ const originalDraft='SYNTHETIC_PRIVATE_DRAFT 87654.32。\r\n原稿Ａ，结论保留。\r\n';debug.draft(originalDraft);
  sources.start('a','python synthetic.py');sources.complete('a',{success:true,output:'247',stderr:'synthetic stderr',exitCode:0});
  sources.start('failed','python failing.py');sources.complete('failed',{success:false,output:'FAILED_OUTPUT_CANARY',stderr:'synthetic failure',exitCode:7});
  sources.complete('failed',{success:false,output:'REPLAY_CANARY',exitCode:7});
  sources.start('unfinished','python still-running.py');
  const id=debug.finish(fd);assert.match(id,/^[a-f0-9]{32}$/);assert.equal(debug.finish(fd),undefined);
- const path=join(archive,id);assert.equal(readFileSync(join(path,'tmp','synthetic.py'),'utf8'),'print(13 * 19)');
+ const path=join(archive,id);assert.equal(readFileSync(join(path,'draft.md'),'utf8'),originalDraft);assert(!sources.read().outputs.includes(originalDraft));assert.equal(readFileSync(join(path,'tmp','synthetic.py'),'utf8'),'print(13 * 19)');
  assert.deepEqual(readFileSync(join(path,'tmp','result.bin')),Buffer.from([0,2,4,6]));assert(!existsSync(join(path,'tmp','symlink.txt')));
  const records=JSON.parse(readFileSync(join(path,'commands.json'),'utf8'));
  assert.equal(records.length,3);assert.equal(records[0].command,'python synthetic.py');assert.equal(records[0].stderr,'synthetic stderr');assert.equal(records[1].exitCode,7);assert.equal(records[2].status,'unfinished');
  assert(!JSON.stringify(records).includes('REPLAY_CANARY'));assert(!sources.read().outputs.includes('FAILED_OUTPUT_CANARY'));
  const modes=directory=>{assert.equal(lstatSync(directory).mode&0o777,0o700);for(const name of readdirSync(directory)){const item=join(directory,name),s=lstatSync(item);if(s.isDirectory())modes(item);else assert.equal(s.mode&0o777,0o600);}};
  modes(archive);
- const audit=safeQuantitativeAudit({numericStatus:'partial',numericDiagnosticId:id,commands:records,tmp:path});
- assert.equal(audit.numericDiagnosticId,id);assert(!JSON.stringify(audit).includes('CANARY'));assert(!JSON.stringify(audit).includes('python'));assert(!JSON.stringify(audit).includes(root));
+ const audit=safeQuantitativeAudit({numericStatus:'partial',numericDiagnosticId:id,commands:records,tmp:path,draft:originalDraft});
+ assert.equal(audit.numericDiagnosticId,id);assert(!JSON.stringify(audit).includes('CANARY'));assert(!JSON.stringify(audit).includes('SYNTHETIC_PRIVATE_DRAFT'));assert(!JSON.stringify(audit).includes('python'));assert(!JSON.stringify(audit).includes(root));
  for(const bad of ['../outside',path,'A'.repeat(32),1,{raw:'PRIVATE'}])assert.equal(safeQuantitativeAudit({numericStatus:'partial',numericDiagnosticId:bad}).numericDiagnosticId,undefined);
  for(let index=0;index<21;index++){
   const task=createTaskDiagnostics(options);task.observe({phase:'start',id:'x',command:'synthetic command'});
@@ -48,7 +49,7 @@ try{
  let fakeNow=Date.now()+24*60*60*1000+1;let pulse;
  startTaskDiagnosticCleanup(options,{now:()=>fakeNow,setTimer:fn=>{pulse=fn;return{unref(){}};}});
  assert.equal(readdirSync(archive).filter(name=>/^[a-f0-9]{32}$/.test(name)).length,0);assert(!existsSync(pending),'interrupted pending capture is reclaimed under the writer lock');
- const again=createTaskDiagnostics(options);const againId=again.finish(fd);assert(againId);assert(existsSync(join(archive,againId)));gate='cli_other';fakeNow+=1000;pulse();assert(!existsSync(join(archive,againId)),'periodic sweep removes expired tasks without a new query');
+ const again=createTaskDiagnostics(options);again.draft(originalDraft);const againId=again.finish(fd);assert(againId);assert(existsSync(join(archive,againId)));gate='cli_other';fakeNow+=1000;pulse();assert(!existsSync(join(archive,againId)),'periodic sweep removes expired tasks without a new query');
  gate='cli_synthetic';
  const expired=createTaskDiagnostics({...options,deadlineMs:Date.now()-1,cleanupDeadlineMs:Date.now()+500});assert(expired.finish(fd),'a business timeout can retain diagnostics within the existing parent cleanup allowance');
  // Exercise lock-serialized completion order independently from wall clock/id order.

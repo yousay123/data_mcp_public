@@ -82,6 +82,19 @@ def write_json(fd, name, value):
     finally: os.close(out)
 
 
+def write_draft(fd, value):
+    if not isinstance(value, str): return
+    data = value.encode('utf8')
+    if len(data) > 200000: raise ValueError()
+    out = os.open('draft.md', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    try:
+        with os.fdopen(out, 'wb', closefd=False) as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(out)
+    finally: os.close(out)
+
+
 def run(request):
     info = os.fstat(3)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -154,6 +167,7 @@ def run(request):
             try: copy(4, tmp)
             finally: os.close(tmp)
             write_json(target, 'commands.json', request.get('commands', []))
+            write_draft(target, request.get('draft'))
             write_json(target, 'meta.json', {'createdAt': now, 'ordinal': ordinal, 'partial': partial or request.get('partial') is True})
             os.fsync(target)
         finally: os.close(target)

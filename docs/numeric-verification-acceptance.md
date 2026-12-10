@@ -26,7 +26,7 @@
 
 仅当受保护结果的宿主可信 app 与 `DATA_MCP_NUMERIC_VERIFICATION_TEST_APP_ID` 精确一致时，收集本次任务的 tmp/ 和配对命令事件；开关未配置、应用不匹配或非受保护结果不保留现场。身份从宿主调用上下文经父进程传给结果 worker，不接受模型申报。
 
-任务停止后尽力归档到插件私有缓存的 `numeric-task-debug/<随机 id>/`，目录 700、文件 600。只复制 tmp/ 下安全的普通文件/目录，不跟随软/硬链接，不保存 input.json、home、reply.md 或 outputs/。命令文件包含命令、真实可得的退出码和输出；原生 CLI 若只给合并输出则明确写 combinedOutput，不伪造 stdout/stderr 拆分，失败时拿不到退出码写 null。该记录与数字来源收集分离，失败命令的日志不会因此成为成功 stdout 证据。
+任务停止后尽力归档到插件私有缓存的 `numeric-task-debug/<随机 id>/`，目录 700、文件 600。复制 tmp/ 下安全的普通文件/目录，不跟随软/硬链接；另将核验前原稿保存为 draft.md，来自已有安全快照读取的 reply.md，或没有该文件时模型的最终回复原文，最多沿用正文的 50000 字符范围。保留原始换行及 Unicode，不使用核验/删数后的正文替代；尚无最终稿的失败/中断现场可没有 draft.md。该文件仅供本地排查，不能作为数值来源或交付附件；不复制 input.json、home 或 outputs/。命令文件包含命令、真实可得的退出码和输出；原生 CLI 若只给合并输出则明确写 combinedOutput，不伪造 stdout/stderr 拆分，失败时拿不到退出码写 null。该记录与数字来源收集分离，失败命令的日志不会因此成为成功 stdout 证据。
 
 清理使用 Python 3.9 已支持的 fd 相对 stat/open/unlink/rmdir，不依赖 Python 3.11 才支持的 rmtree 参数；删除绑定到读取元数据时的 inode，目录被替换则终止该轮，不针对新目录盲重试。
 
