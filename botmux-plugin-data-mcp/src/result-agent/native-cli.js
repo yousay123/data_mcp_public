@@ -1,3 +1,4 @@
+import { cliModel, recordResponseModel } from './model-selection.js';
 import { createTaskDiagnostics } from './task-diagnostics.js';
 import { createExecutionSources } from './execution-sources.js';
 import { snapshotExecutionFiles } from './execution-files.js';
@@ -229,7 +230,8 @@ async function runNativeResultTaskImpl(options,lifetime) {
         check();
         const imageRequest = imageHistory.prepare(JSON.parse(Buffer.concat(chunks).toString('utf8')));
         const payload = imageRequest.payload;
-        if (payload.model !== config.model || payload.stream !== true) throw fail('invalid_provider_request');
+        if (payload.model !== cliModel(config) || payload.stream !== true) throw fail('invalid_provider_request');
+        if(config.model===undefined)delete payload.model;
         if(config.enableThinking!==undefined)payload.chat_template_kwargs={...payload.chat_template_kwargs,enable_thinking:config.enableThinking};
         if(config.temperature!==undefined)payload.temperature=config.temperature;
         if(config.maxTokens!==undefined)payload.max_output_tokens=config.maxTokens;
@@ -291,6 +293,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
           }
           observer=createNativeStreamMetrics({onContent:()=>providerTiming.firstContent(),
             onImageToolRequested:id=>timing.imageToolRequested(id),
+            onModel:model=>recordResponseModel(audit,model),
             onTerminal:outcome=>{terminal??=outcome;if(terminal==='completed')imageRequest.completed();providerTiming.end(terminal);providerFinishes.delete(finishProvider);},
             onUnobserved:()=>providerTiming.unobserved()});
           res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -366,7 +369,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     const args = [
       '-c', 'check_for_update_on_startup=false', '-c', 'web_search="disabled"',
       '-c', 'features.multi_agent=false', '-c', 'features.view_image=true', '-c', 'project_doc_max_bytes=0',
-      '-c', 'model_provider="result_internal"', '-c', `model=${JSON.stringify(config.model)}`,
+      '-c', 'model_provider="result_internal"', '-c', `model=${JSON.stringify(cliModel(config))}`,
       '-c', 'model_providers.result_internal.name="result_internal"',
       '-c', `model_providers.result_internal.base_url="http://127.0.0.1:${server.address().port}/v1"`,
       '-c', 'model_providers.result_internal.env_key="RESULT_TASK_KEY"',
@@ -384,7 +387,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
       ...(helperRoot ? { PYTHONPATH: helperRoot, PYTHONDONTWRITEBYTECODE: '1', DM_ANALYSIS_AUDIT_FILE: helperAuditPath } : {}) };
     const launch = cliKind === 'claude' ? claudeLaunch({ binary: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_BIN') || 'claude',
       env: childEnv, root, inputPath, readonlyRoots: [...(dependencyRoots ? JSON.parse(dependencyRoots).map(path => realpathSync(path)) : []), ...(helperRoot ? [helperRoot] : [])],
-      port: server.address().port, model: config.model,
+      port: server.address().port, model: cliModel(config),
       python: options.runtimeConfig.value('DATA_MCP_RESULT_CLI_PYTHON'),
       instructions: RESULT_TASK_INSTRUCTIONS, taskId, hostTool: !!hostToolDefinition, maxTokens: config.maxTokens,
       maxAttempts: config.maxAttempts, contextLimitTokens: config.contextLimitTokens })
@@ -449,7 +452,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     timer = setTimeout(() => { failTurn(new Error('result_agent_timeout')); stop(); }, Math.max(1, config.deadlineMs - Date.now()));
     if (cliKind === 'claude') {
       nativeThreadId = taskId; nativeTurnId = taskId;
-      claudeProtocol = attachClaudeProtocol(child, { model: config.model, taskId, timing, audit, fail: failTurn,
+      claudeProtocol = attachClaudeProtocol(child, { model: cliModel(config), taskId, timing, audit, fail: failTurn,
         complete: text => { finalText = text; succeedTurn(); }, executionSources, maxBytes: MAX_REQUEST,
         countBytes: chunk => { totalReplyBytes += chunk.length; if (totalReplyBytes > MAX_REQUEST) { failTurn(fail('reply_too_large')); stop(); } } });
     } else {
@@ -508,7 +511,7 @@ async function runNativeResultTaskImpl(options,lifetime) {
     });
     await rpc('initialize', { clientInfo: { name: 'data-mcp-result', version: '1' }, capabilities: { experimentalApi: true } });
     send({ jsonrpc: '2.0', method: 'initialized', params: {} });
-    const thread = await rpc('thread/start', { cwd: root, model: config.model, modelProvider: 'result_internal', approvalPolicy: 'never', ephemeral: true, baseInstructions: RESULT_TASK_INSTRUCTIONS,
+    const thread = await rpc('thread/start', { cwd: root, model: cliModel(config), modelProvider: 'result_internal', approvalPolicy: 'never', ephemeral: true, baseInstructions: RESULT_TASK_INSTRUCTIONS,
       ...(options.executeHostTool ? { dynamicTools: [{ type: 'function', name: 'lark_cli', description: 'Run the existing lark-cli through the private tool executor using the host-bound resource identity. Use its normal argv, --help, schema and skills commands; credentials stay in the private executor. API results remain inside this protected task. Never repeat a write after an uncertain outcome.', inputSchema: { type: 'object', properties: { args: { type: 'array', items: { anyOf: [{ type: 'string' }, { type: 'object', properties: { file: { type: 'string', description: 'Task-local file in tmp/ (tool input) or outputs/ (also a final attachment) to snapshot for this CLI argument' }, prefix: { type: 'string', enum: ['@'] } }, required: ['file'], additionalProperties: false }] }, minItems: 1, maxItems: 256 } }, required: ['args'], additionalProperties: false } }] } : {}) });
     nativeThreadId = thread.thread.id;
     }

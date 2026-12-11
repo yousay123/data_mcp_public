@@ -13,7 +13,7 @@ const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const root = mkdtempSync(join(tmpdir(), 'data-mcp-delivery-'));
 const pluginHome = join(root, 'plugin-home');
 const hostEnvFile = join(root, 'host.env');
-const missingModelEnvFile = join(root, 'host-missing-model.env');
+const missingConfigEnvFile = join(root, 'host-missing-config.env');
 const botmuxLog = join(root, 'botmux.jsonl');
 const sentinel = 'CONFIDENTIAL_BUSINESS_ROW_7319';
 const modelOutput = '受控分析结果：合成记录。';
@@ -122,8 +122,7 @@ writeFileSync(hostEnvFile, [
   'DATA_MCP_RESULT_MODEL_API_KEY=internal-test-key',
   'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef',
 ].join('\n') + '\n', { mode: 0o600 });
-writeFileSync(missingModelEnvFile, [
-  `DATA_MCP_RESULT_MODEL_ENDPOINT=http://127.0.0.1:${modelAddress.port}/v1/chat/completions`,
+writeFileSync(missingConfigEnvFile, [
   'DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS=127.0.0.1',
   'DATA_MCP_RESULT_MODEL_API_KEY=internal-test-key',
   'DATA_MCP_RESULT_BINDING_HMAC_KEY=0123456789abcdef0123456789abcdef',
@@ -396,16 +395,16 @@ if (!modelFailureCard.includes('result_agent_http_503')
   throw new Error('result Agent failure card was not actionable and redacted');
 }
 
-const missingModel = await runPlugin([{
+const missingConfig = await runPlugin([{
   name: 'deliver_query_result_for_user',
   arguments: {
-    sql: 'SELECT amount FROM fixture', query_plan_id: 'missing-model',
+    sql: 'SELECT amount FROM fixture', query_plan_id: 'missing-config',
     output_mode: 'analysis', question: '验证配置缺失降级',
   },
-  _meta: { botmuxTrustedCaller: { ...caller, turnId: 'om_missing_model' } },
-}], { KSHER_AGENT_DATA_MCP_ENV_FILE: missingModelEnvFile });
-if (toolPayload(missingModel[0]).status !== 'delivered') {
-  throw new Error('missing result model did not return a safe direct reply');
+  _meta: { botmuxTrustedCaller: { ...caller, turnId: 'om_missing_config' } },
+}], { KSHER_AGENT_DATA_MCP_ENV_FILE: missingConfigEnvFile });
+if (toolPayload(missingConfig[0]).status !== 'delivered') {
+  throw new Error('missing result configuration did not return a safe direct reply');
 }
 const auditRows = readFileSync(join(pluginHome, 'active-results-v1', 'audit.jsonl'), 'utf8')
   .trim().split('\n').filter(Boolean).map(JSON.parse);
@@ -416,8 +415,8 @@ if (!auditRows.some(row=>row.status==='result_agent_not_configured' && row.actio
 if (!auditRows.some(row=>row.status==='result_agent_succeeded' && row.model_id==='internal-test-model' && row.prompt_template_version==='result-agent-native-cli-v1' && row.input_row_count===2 && row.execution_strategy==='direct'))throw new Error('native success audit lost its safe trace');
 if ([sentinel,'internal-test-key',root].some(value=>JSON.stringify(auditRows).includes(value)))throw new Error('safe audit leaked a protected value');
 if (!latestSend()?.content?.includes('result_agent_not_configured')
-  || JSON.stringify(missingModel[0]).includes('CONFIDENTIAL_BUSINESS_ROW_7319')) {
-  throw new Error('missing-model reply did not explain the safe error or exposed raw rows');
+  || JSON.stringify(missingConfig[0]).includes('CONFIDENTIAL_BUSINESS_ROW_7319')) {
+  throw new Error('missing-config reply did not explain the safe error or exposed raw rows');
 }
 
 modelFailuresRemaining = 0; ungroundedResponsesRemaining = 0;

@@ -29,10 +29,10 @@ function attachAudit(error, audit) {
 
 function modelConfig(runtimeConfig) {
   const endpointValue = runtimeConfig.value('DATA_MCP_RESULT_MODEL_ENDPOINT');
-  const model = runtimeConfig.value('DATA_MCP_RESULT_MODEL');
+  const model = runtimeConfig.value('DATA_MCP_RESULT_MODEL') || undefined;
   const allowedHosts = new Set((runtimeConfig.value('DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS') || '')
     .split(',').map(value => value.trim().toLowerCase()).filter(Boolean));
-  if (!endpointValue || !model || allowedHosts.size === 0) throw new Error('result_agent_not_configured');
+  if (!endpointValue || allowedHosts.size === 0) throw new Error('result_agent_not_configured');
   const endpoint = new URL(endpointValue);
   if (!['http:', 'https:'].includes(endpoint.protocol)
     || endpoint.username || endpoint.password

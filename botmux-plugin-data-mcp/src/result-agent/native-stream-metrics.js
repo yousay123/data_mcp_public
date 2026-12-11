@@ -9,7 +9,7 @@ const TERMINALS = new Map([['response.completed','completed'], ['response.failed
 // Observe a bounded SSE frame inside the protected worker. Never export event
 // bodies or alter the bytes forwarded to the CLI. Oversized/unparseable events
 // are counted as unobserved, never turned into successful model completions.
-export function createNativeStreamMetrics({ onContent, onTerminal, onUnobserved, onImageToolRequested }) {
+export function createNativeStreamMetrics({ onContent, onTerminal, onUnobserved, onImageToolRequested, onModel }) {
   const decoder = new StringDecoder('utf8');
   let line = '', lineBytes = 0, lineHasContent = false, data = [], event = '', bytes = 0, skipped = false, finished = false, content = false;
   function dispatch() {
@@ -19,6 +19,7 @@ export function createNativeStreamMetrics({ onContent, onTerminal, onUnobserved,
         const item = JSON.parse(data.join('\n'));
         if (!item || typeof item!=='object' || Array.isArray(item)) throw new Error('invalid_event');
         const type = typeof item?.type === 'string' ? item.type : event;
+        onModel?.(item.response?.model);
         if (!content && CONTENT_EVENTS.has(type) && typeof item.delta === 'string' && item.delta.length) {
           content = true; onContent();
         }

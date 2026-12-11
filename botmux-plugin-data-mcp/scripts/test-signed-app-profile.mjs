@@ -319,7 +319,6 @@ for (const [label, mutate] of [
   ['missing internal auth', values => { delete values.DATA_MCP_INTERNAL_AUTH_TOKEN; }],
   ['missing model endpoint', values => { delete values.DATA_MCP_RESULT_MODEL_ENDPOINT; }],
   ['missing allowed hosts', values => { delete values.DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS; }],
-  ['missing model', values => { delete values.DATA_MCP_RESULT_MODEL; }],
   ['disabled socket', values => { values.DATA_MCP_SERVICE_SOCKET_PATH = 'disabled'; }],
 ]) {
   const invalidPath = join(root, `${label.replaceAll(' ', '-')}.env`);

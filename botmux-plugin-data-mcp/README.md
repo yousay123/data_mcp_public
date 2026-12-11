@@ -173,7 +173,7 @@ Environment contract:
     the model moves to the Tencent Cloud private network; never use it as a
     production deployment substitute.
 - `DATA_MCP_RESULT_MODEL`
-  - Internal model name.
+  - Optional internal model name. If omitted, chat and tokenize requests omit `model`; the inference service selects its deployed model. The validated response model name is recorded as `response_model` in the audit.
 - `DATA_MCP_RESULT_MODEL_API_KEY`
 
 结果代理在独立子进程中运行，查库与加工共享宿主配置的绝对截止时间，并保留投递余量。
