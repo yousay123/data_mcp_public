@@ -1,6 +1,7 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from uuid import uuid4
 
@@ -54,6 +55,7 @@ CLICKHOUSE_SQL_ERROR_NAMES = frozenset(
         "MISSING_COLUMNS",
         "MULTIPLE_EXPRESSIONS_FOR_ALIAS",
         "NOT_AN_AGGREGATE",
+        "NO_COMMON_TYPE",
         "NO_SUCH_COLUMN_IN_TABLE",
         "NUMBER_OF_ARGUMENTS_DOESNT_MATCH",
         "SYNTAX_ERROR",
@@ -72,6 +74,13 @@ CLICKHOUSE_SQL_ERROR_NAMES = frozenset(
 )
 
 CLICKHOUSE_ERROR_NAME_PATTERN = re.compile(r"\(([A-Z][A-Z0-9_]+)\)(?=\s*(?:\(version\b|$))")
+CLICKHOUSE_RESOURCE_ERROR_NAMES = frozenset(
+    {
+        "MEMORY_LIMIT_EXCEEDED", "TOO_MANY_SIMULTANEOUS_QUERIES",
+        "TIMEOUT_EXCEEDED", "TOO_SLOW", "QUOTA_EXCEEDED", "TOO_MANY_ROWS_OR_BYTES",
+    }
+)
+CLICKHOUSE_ERROR_CODE_PATTERN = re.compile(r"^TChouse-C HTTP \d{3}: Code:\s*(\d{1,6})\.")
 
 BLOCKED_READONLY_EXPRESSIONS = (
     exp.Delete,
@@ -416,36 +425,39 @@ class SqlGuard:
     ) -> list[ValidationIssue]:
         target = parse_clickhouse_jdbc_url(credential.jdbc_url)
         probe_sql = f"SELECT * FROM ({self._normalize_sql(expression)}) AS _mcp_query_probe LIMIT 0"
+        probe_query_id = f"metadata_probe_query_{uuid4().hex}"
+        started = monotonic()
         try:
             execute_clickhouse_json(
                 target=target,
                 sql=probe_sql,
-                query_id=f"metadata_probe_query_{uuid4().hex}",
+                query_id=probe_query_id,
                 timeout_seconds=min(self.settings.query_timeout_seconds, 15),
             )
         except HTTPError as exc:
-            message = sanitize_clickhouse_error(exc, target.password)
-            return [_classify_clickhouse_probe_error(credential, message)]
-        except URLError:
-            return [
-                ValidationIssue(
-                    code="datasource_unreachable",
-                    severity="error",
-                    message="TChouse-C 网络连接失败",
-                    suggested_action="请检查 TChouse-C 网络、地址和服务状态后重试",
-                )
-            ]
+            issue = _read_probe_http_error(exc, target.password, probe_query_id)
+        except TimeoutError:
+            issue = _connection_probe_issue(probe_query_id, timeout=True)
+        except URLError as exc:
+            issue = _connection_probe_issue(
+                probe_query_id, timeout=isinstance(exc.reason, TimeoutError),
+            )
+        except ConnectionError:
+            issue = _connection_probe_issue(probe_query_id, timeout=False)
         except Exception:
-            return [
-                ValidationIssue(
-                    code="internal_error",
-                    severity="error",
-                    message="TChouse-C 查询级预检发生内部错误",
-                    suggested_action="请联系 Data MCP 维护方检查查询级预检服务",
-                )
-            ]
+            issue = ValidationIssue(
+                code="internal_error",
+                severity="error",
+                message="TChouse-C 查询级预检发生内部错误",
+                suggested_action="请联系 Data MCP 维护方检查查询级预检服务",
+                failure_stage="query_access_probe",
+                probe_query_id=probe_query_id,
+                retryable=False,
+            )
         else:
             return []
+        issue.elapsed_ms = max(0, int((monotonic() - started) * 1000))
+        return [issue]
 
     def _partition_issues(
         self,
@@ -665,37 +677,122 @@ def _has_unsafe_system_users_projection(expression: exp.Expression) -> bool:
     return False
 
 
+def _read_probe_http_error(exc: HTTPError, password: str, probe_query_id: str) -> ValidationIssue:
+    # HTTPError exposes a response stream. Reading its error body can itself
+    # time out or disconnect; exceptions inside an except block do not flow
+    # through the sibling transport handlers in _probe_query_access.
+    try:
+        message = sanitize_clickhouse_error(exc, password)
+    except TimeoutError:
+        issue = _connection_probe_issue(probe_query_id, timeout=True)
+    except (URLError, ConnectionError) as read_error:
+        issue = _connection_probe_issue(
+            probe_query_id, timeout=isinstance(getattr(read_error, "reason", None), TimeoutError),
+        )
+    except Exception:
+        message = ""
+        issue = _classify_clickhouse_probe_error(
+            message, http_status=exc.code, probe_query_id=probe_query_id,
+        )
+    else:
+        return _classify_clickhouse_probe_error(
+            message, http_status=exc.code, probe_query_id=probe_query_id,
+        )
+    issue.http_status = exc.code
+    return issue
+
+
+def _connection_probe_issue(probe_query_id: str, *, timeout: bool) -> ValidationIssue:
+    return ValidationIssue(
+        code="datasource_timeout" if timeout else "datasource_unreachable",
+        severity="error",
+        message="只读预检等待响应超时" if timeout else "TChouse-C 网络连接失败",
+        suggested_action=(
+            "请检查网络、服务负载和查询开销后重新校验，勿原样连续重试"
+            if timeout else "请检查 TChouse-C 网络、地址和服务状态后重试"
+        ),
+        failure_stage="query_access_probe",
+        probe_query_id=probe_query_id,
+        retryable=True,
+    )
+
+
 def _classify_clickhouse_probe_error(
-    credential: CredentialRef,
     message: str,
+    *,
+    http_status: int,
+    probe_query_id: str,
 ) -> ValidationIssue:
     error_name = _clickhouse_error_name(message)
+    code_match = CLICKHOUSE_ERROR_CODE_PATTERN.match(message)
+    known_names = (
+        CLICKHOUSE_PERMISSION_ERROR_NAMES | CLICKHOUSE_SQL_ERROR_NAMES
+        | CLICKHOUSE_RESOURCE_ERROR_NAMES
+    )
+    diagnostics = {
+        "failure_stage": "query_access_probe",
+        "probe_query_id": probe_query_id,
+        "http_status": http_status,
+        "ck_error_code": int(code_match[1]) if code_match else None,
+        # Only controlled engine names leave this boundary; never echo SQL or
+        # arbitrary upstream text, including an unrecognised exception name.
+        "ck_error_name": error_name if error_name in known_names else None,
+    }
     if error_name in CLICKHOUSE_PERMISSION_ERROR_NAMES:
         return ValidationIssue(
             code="permission_denied",
             severity="error",
-            message=(
-                f"数据库账号 {credential.tchouse_account} 无法通过当前 SQL 的只读权限预检："
-                f"{message}"
-            ),
+            message="当前用户未通过 SQL 只读权限预检",
             suggested_action=(
                 "请确认当前提问人的 TChouse-C 账号已被授权 SQL 涉及表和字段的 SELECT 权限"
             ),
+            retryable=False,
+            **diagnostics,
         )
 
     if error_name in CLICKHOUSE_SQL_ERROR_NAMES:
         return ValidationIssue(
             code="sql_error",
             severity="error",
-            message=f"当前 SQL 未通过 TChouse-C 引擎校验：{message}",
-            suggested_action="请修正 SQL 的语法、字段引用或聚合规则后重新校验",
+            message="SQL 类型不兼容" if error_name == "NO_COMMON_TYPE" else "SQL 未通过数据引擎校验",
+            suggested_action=(
+                "请修正 SQL 中比较、UNION 等表达式的类型，按业务精度要求处理；勿原样重试"
+                if error_name == "NO_COMMON_TYPE"
+                else "请修正 SQL 的语法、字段引用或聚合规则后重新校验"
+            ),
+            retryable=False,
+            **diagnostics,
+        )
+
+    if error_name in CLICKHOUSE_RESOURCE_ERROR_NAMES:
+        concurrent = error_name == "TOO_MANY_SIMULTANEOUS_QUERIES"
+        messages = {
+            "MEMORY_LIMIT_EXCEEDED": "查询触发内存限制",
+            "TOO_MANY_SIMULTANEOUS_QUERIES": "查询触发并发限制",
+            "TIMEOUT_EXCEEDED": "查询触发执行时间限制",
+            "TOO_SLOW": "查询触发执行速度限制",
+            "QUOTA_EXCEEDED": "查询触发配额限制",
+            "TOO_MANY_ROWS_OR_BYTES": "查询触发数据规模限制",
+        }
+        return ValidationIssue(
+            code="resource_limit_exceeded",
+            severity="error",
+            message=messages[error_name],
+            suggested_action=(
+                "请等待并发下降后重新校验，避免连续重试"
+                if concurrent else "请检查查询开销、配额及限制配置后重新校验，勿原样重试"
+            ),
+            retryable=concurrent,
+            **diagnostics,
         )
 
     return ValidationIssue(
         code="datasource_error",
         severity="error",
-        message=f"TChouse-C 无法完成当前 SQL 的只读预检：{message}",
-        suggested_action="请稍后重试；若持续失败，请联系维护方根据错误详情检查数据源",
+        message="只读预检收到 HTTP 错误，具体原因未确定",
+        suggested_action="请联系维护方按预检请求标识核对 CK 或代理日志，勿原样连续重试",
+        retryable=False,
+        **diagnostics,
     )
 
 

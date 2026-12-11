@@ -578,6 +578,13 @@ class DataMcpService:
                     "datasource": result.datasource,
                     "credential": credential.masked() if credential else None,
                     "issue_codes": [issue.code for issue in result.issues],
+                    "probe_diagnostics": [
+                        issue.model_dump(include={
+                            "code", "failure_stage", "probe_query_id", "http_status",
+                            "ck_error_code", "ck_error_name", "retryable", "elapsed_ms",
+                        }, exclude_none=True)
+                        for issue in result.issues if issue.probe_query_id
+                    ],
                     "repair_chain_id": active_chain_id,
                     "execution_mode": execution_mode,
                     "query_plan_max_runs": EXECUTION_MODE_MAX_RUNS[execution_mode],
