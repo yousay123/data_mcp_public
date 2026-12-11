@@ -626,6 +626,55 @@ def test_validate_sql_for_user_audits_lark_app_id(monkeypatch) -> None:
     assert events[0].lark_app_id == "cli_example"
 
 
+def test_validate_probe_diagnostics_survive_response_and_audit(monkeypatch) -> None:
+    from io import BytesIO
+    from urllib.error import HTTPError
+    from ksher_agent_data_mcp.db import sql_guard as guard_module
+
+    events = []
+    probe_ids = []
+    marker = "SYNTHETIC_PRIVATE_DRIVER_TEXT"
+    monkeypatch.setattr(service_module.audit_logger, "emit", events.append)
+    service = DataMcpService(build_container(Settings(
+        METADATA_PROVIDER="tchouse_c", CREDENTIAL_PROVIDER="memory",
+        REQUIRE_PARTITION_FILTER=False,
+    )))
+    monkeypatch.setattr(service, "_resolve_validation_credential", lambda *args: CredentialRef(
+        user_union_id="on_example_user", datasource="tchouse-c",
+        tchouse_account="synthetic_user",
+        jdbc_url="clickhouse://synthetic.invalid:8123?user=synthetic_user&password=synthetic_test_password",
+        password_secret_ref="memory://synthetic",
+    ))
+
+    def fail_probe(target, sql, query_id, timeout_seconds):
+        probe_ids.append(query_id)
+        raise HTTPError("http://synthetic.invalid", 500, "Synthetic", None, BytesIO(
+            f"Code: 386. DB::Exception: {marker} (NO_COMMON_TYPE) (version 23.8)".encode(),
+        ))
+
+    monkeypatch.setattr(guard_module, "execute_clickhouse_json", fail_probe)
+    result = service.validate_sql_for_user(
+        "on_example_user", "ou_example_user", "SELECT sample_value FROM synthetic.events",
+        request_lark_app_id=APP_ID, audit_context=HUMAN_AUDIT_CONTEXT,
+    )
+    assert result["status"] == Status.VALIDATION_ERROR
+    issue = result["issues"][0]
+    assert issue["code"] == "sql_error"
+    assert [issue["probe_query_id"]] == probe_ids
+    assert issue["ck_error_name"] == "NO_COMMON_TYPE"
+    assert issue["ck_error_code"] == 386
+    assert issue["retryable"] is False
+    audit = next(event for event in events if event.event_type == "validate_sql")
+    diagnostics = audit.detail["probe_diagnostics"]
+    assert diagnostics == [{key: issue[key] for key in (
+        "code", "failure_stage", "probe_query_id", "http_status", "ck_error_code",
+        "ck_error_name", "retryable", "elapsed_ms",
+    )}]
+    assert marker not in str(result)
+    assert marker not in str(audit.detail)
+    assert issue["elapsed_ms"] >= 0
+
+
 def test_validate_sql_for_user_audits_caller_context(monkeypatch) -> None:
     events = []
     monkeypatch.setattr(service_module.audit_logger, "emit", events.append)

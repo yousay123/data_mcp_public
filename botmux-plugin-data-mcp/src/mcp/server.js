@@ -13,6 +13,7 @@ import {inspectRegisteredResources} from './registered-resource-inspection.js';
 import { safeNativeTiming } from '../result-agent/native-timing.js';
 import { requestServiceJson } from './service-transport.js';
 import { sanitizeMetadataSearchResult } from './metadata-search-result.js';
+import { safeValidationDiagnostics, validationExceptionGuidance } from './validation-diagnostics.js';
 import { analysisOutcomeFor } from './analysis-outcome.js';
 import { RESULT_PREPARATION_BUDGET_MS, RESULT_TOOL_TIMEOUT_MS } from '../result-agent/execution-budget.js';
 import { safePlanningAudit, safeCompressionOutcome } from './planning-audit.js';
@@ -511,42 +512,36 @@ function collapsedValidationDetail(caller) {
 // These service issue classes can contain raw parser/driver exceptions. Keep
 // actionable fixed guidance, while preserving controlled table/partition
 // diagnostics such as missing_partition_filter and unknown_table.
-const VALIDATION_EXCEPTION_GUIDANCE = {
-  permission_denied: {message:'当前用户未通过 SQL 只读权限预检',suggested_action:'核对当前身份对 SQL 涉及表和字段的 SELECT 权限'},
-  sql_error: {message:'SQL 未通过数据引擎校验',suggested_action:'按已确认的表字段、语法和聚合规则修正 SQL 后重新校验'},
-  parse_error: {message:'SQL 解析失败',suggested_action:'核对原 SQL 的语法和方言后重新校验'},
-  datasource_error: {message:'数据源无法完成只读预检',suggested_action:'稍后重试；持续失败请联系数据服务维护方'},
-  internal_error: {message:'SQL 预检发生内部错误',suggested_action:'联系数据服务维护方根据内部审计检查预检服务'},
-};
-
 function sanitizeValidationResult(body) {
   if (!body || body.status !== 'success') {
-    const issues = Array.isArray(body?.issues)
-      ? body.issues.slice(0, 20).flatMap(issue => {
+    const sourceIssues = Array.isArray(body?.issues) ? body.issues : [];
+    const issues = sourceIssues.slice(0, 20).flatMap(issue => {
         if (!issue || typeof issue !== 'object' || Array.isArray(issue)) return [];
         const code = typeof issue.code === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(issue.code)
           ? issue.code : null;
         if (!code) return [];
-        const guidance=Object.hasOwn(VALIDATION_EXCEPTION_GUIDANCE,code)?VALIDATION_EXCEPTION_GUIDANCE[code]:undefined;
+        const guidance = validationExceptionGuidance(issue);
         return [{
           code,
           severity: typeof issue.severity === 'string' && /^[a-z]{1,20}$/.test(issue.severity)
             ? issue.severity : 'error',
+          ...safeValidationDiagnostics(issue),
           ...(guidance || {
             ...(typeof issue.message === 'string' && issue.message.length <= 500 ? {message:issue.message} : {}),
             ...(typeof issue.suggested_action === 'string' && issue.suggested_action.length <= 500 ? {suggested_action:issue.suggested_action} : {}),
           }),
         }];
-      })
-      : [];
+      });
     const directCode = typeof body?.error_code === 'string'
       && /^[A-Za-z0-9_.-]{1,128}$/.test(body.error_code)
       ? body.error_code : null;
     return {
       status: 'validation_error',
-      error_code: directCode || (issues.length === 1 ? issues[0].code : 'sql_validation_failed'),
-      message: issues.length === 1 && issues[0].message
+      error_code: sourceIssues.length > 1 ? 'sql_validation_failed'
+        : directCode || (issues.length === 1 ? issues[0].code : 'sql_validation_failed'),
+      message: sourceIssues.length === 1 && issues.length === 1 && issues[0].message
         ? issues[0].message : 'SQL 校验失败，请根据安全问题码修正后重新校验',
+      ...(sourceIssues.length > issues.length ? { omitted_issue_count: sourceIssues.length - issues.length } : {}),
       ...(issues.length ? { issues } : {}),
     };
   }

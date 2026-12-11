@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from urllib.error import HTTPError, URLError
 
+import pytest
+
 from ksher_agent_data_mcp.config import Settings
 from ksher_agent_data_mcp.db import sql_guard as sql_guard_module
 from ksher_agent_data_mcp.db.sql_guard import SqlGuard
@@ -893,7 +895,116 @@ def test_query_probe_http_error_redacts_password(monkeypatch) -> None:
 
     assert result.status == Status.VALIDATION_ERROR
     assert password not in result.issues[0].message
-    assert "***" in result.issues[0].message
+    assert "DB::Exception" not in result.issues[0].message
+    assert result.issues[0].http_status == 500
+    assert result.issues[0].probe_query_id is not None
+
+
+def test_query_probe_type_error_retains_safe_identity_without_exception_text(monkeypatch) -> None:
+    # Independent synthetic SQL/exception: no incident values or records.
+    marker = "SYNTHETIC_PRIVATE_EXCEPTION"
+    seen_ids = []
+
+    def fail_probe(target, sql, query_id, timeout_seconds):
+        seen_ids.append(query_id)
+        raise HTTPError(
+            "http://synthetic.invalid/", 500, "Synthetic", None,
+            BytesIO((
+                f"Code: 386. DB::Exception: {marker} equals(sample_price, 57.125) "
+                "(NO_COMMON_TYPE) (version 23.8.9.1)"
+            ).encode()),
+        )
+
+    monkeypatch.setattr(sql_guard_module, "execute_clickhouse_json", fail_probe)
+    guard = SqlGuard(
+        settings=Settings(METADATA_PROVIDER="tchouse_c", REQUIRE_PARTITION_FILTER=False),
+        catalog=DenyingTChouseCMetadataCatalog(),
+    )
+    result = guard.validate(
+        _user(), "SELECT sample_price FROM synthetic.events WHERE sample_price = 57.125",
+        credential=_credential(),
+    )
+    issue = result.issues[0]
+    assert result.status == Status.VALIDATION_ERROR
+    assert issue.code == "sql_error"
+    assert issue.retryable is False
+    assert issue.ck_error_code == 386
+    assert issue.ck_error_name == "NO_COMMON_TYPE"
+    assert issue.http_status == 500
+    assert issue.failure_stage == "query_access_probe"
+    assert [issue.probe_query_id] == seen_ids
+    assert marker not in result.model_dump_json()
+    assert "57.125" not in result.model_dump_json()
+    assert "sample_price" not in issue.message
+
+
+@pytest.mark.parametrize(("name", "code", "retryable"), [
+    ("MEMORY_LIMIT_EXCEEDED", "resource_limit_exceeded", False),
+    ("TOO_MANY_SIMULTANEOUS_QUERIES", "resource_limit_exceeded", True),
+    ("TIMEOUT_EXCEEDED", "resource_limit_exceeded", False),
+    ("TOO_SLOW", "resource_limit_exceeded", False),
+    ("QUOTA_EXCEEDED", "resource_limit_exceeded", False),
+    ("TOO_MANY_ROWS_OR_BYTES", "resource_limit_exceeded", False),
+    ("ACCESS_DENIED", "permission_denied", False),
+    ("UNKNOWN_IDENTIFIER", "sql_error", False),
+    ("SYNTHETIC_PRIVATE_ERROR_NAME", "datasource_error", False),
+])
+def test_query_probe_classifies_retry_and_bounds_diagnostics(monkeypatch, name, code, retryable):
+    result = _query_probe_result(monkeypatch, _clickhouse_http_error(name))
+    issue = result.issues[0]
+    assert issue.code == code
+    assert issue.retryable is retryable
+    assert issue.http_status == 500
+    assert issue.probe_query_id.startswith("metadata_probe_query_")
+    assert issue.ck_error_name == (None if name.startswith("SYNTHETIC_") else name)
+    assert "SYNTHETIC_PRIVATE_ERROR_NAME" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(("failure", "code"), [
+    (TimeoutError("SYNTHETIC_PRIVATE_TIMEOUT"), "datasource_timeout"),
+    (URLError(TimeoutError("SYNTHETIC_PRIVATE_TIMEOUT")), "datasource_timeout"),
+    (ConnectionResetError("SYNTHETIC_PRIVATE_RESET"), "datasource_unreachable"),
+    (URLError("SYNTHETIC_PRIVATE_CONNECTION"), "datasource_unreachable"),
+])
+def test_query_probe_transport_failures_keep_category_and_elapsed(monkeypatch, failure, code):
+    clock = iter([40.0, 40.125])
+    monkeypatch.setattr(sql_guard_module, "monotonic", lambda: next(clock))
+    result = _query_probe_result(monkeypatch, failure)
+    issue = result.issues[0]
+    assert issue.code == code
+    assert issue.retryable is True
+    assert issue.elapsed_ms == 125
+    assert issue.failure_stage == "query_access_probe"
+    assert issue.probe_query_id.startswith("metadata_probe_query_")
+    assert "SYNTHETIC_PRIVATE" not in result.model_dump_json()
+
+
+@pytest.mark.parametrize(("read_error", "code"), [
+    (TimeoutError("SYNTHETIC_PRIVATE_BODY"), "datasource_timeout"),
+    (URLError(TimeoutError("SYNTHETIC_PRIVATE_BODY")), "datasource_timeout"),
+    (ConnectionResetError("SYNTHETIC_PRIVATE_BODY"), "datasource_unreachable"),
+    (ValueError("SYNTHETIC_PRIVATE_BODY"), "datasource_error"),
+])
+def test_query_probe_error_body_failure_keeps_http_and_probe_identity(monkeypatch, read_error, code):
+    class FailingBody:
+        def read(self, size):
+            raise read_error
+
+        def close(self):
+            pass
+
+    clock = iter([50.0, 50.125])
+    monkeypatch.setattr(sql_guard_module, "monotonic", lambda: next(clock))
+    failure = HTTPError("http://synthetic.invalid", 502, "Synthetic", None, FailingBody())
+    result = _query_probe_result(monkeypatch, failure)
+    issue = result.issues[0]
+    assert issue.code == code
+    assert issue.http_status == 502
+    assert issue.elapsed_ms == 125
+    assert issue.probe_query_id.startswith("metadata_probe_query_")
+    assert issue.ck_error_code is None
+    assert issue.retryable is (code != "datasource_error")
+    assert "SYNTHETIC_PRIVATE_BODY" not in result.model_dump_json()
 
 
 def test_blocks_non_tchouse_c_datasource() -> None:

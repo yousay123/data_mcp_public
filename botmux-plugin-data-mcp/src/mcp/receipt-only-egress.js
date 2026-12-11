@@ -1,3 +1,5 @@
+import { validationFailureReceipt } from './validation-diagnostics.js';
+
 const CATALOG_TOOLS = new Set([
   'data_mcp_identity_probe', 'data_mcp_query_plan', 'search_metadata_snapshot',
 ]);
@@ -108,7 +110,7 @@ export function receiptOnlyPayload(name, body, caller) {
   if (name === 'validate_sql_for_user') {
     return body?.status === 'success' && typeof body.query_plan_id === 'string'
       ? { status: 'success', query_plan_id: body.query_plan_id }
-      : { status: 'validation_error' };
+      : validationFailureReceipt(body);
   }
   const result = { status: SAFE_STATUSES.has(body?.status) ? body.status : 'unknown' };
   if (/^data-(?:result(?:-error)?|followup)-[a-f0-9-]{36}$/.test(body?.deliveryId ?? '')) {

@@ -130,6 +130,13 @@ class ValidationIssue(BaseModel):
     severity: str
     message: str
     suggested_action: str | None = None
+    failure_stage: str | None = None
+    probe_query_id: str | None = None
+    http_status: int | None = None
+    ck_error_code: int | None = None
+    ck_error_name: str | None = None
+    retryable: bool | None = None
+    elapsed_ms: int | None = None
 
 
 class SqlValidationResult(BaseModel):

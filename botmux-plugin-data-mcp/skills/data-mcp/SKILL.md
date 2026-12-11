@@ -185,6 +185,17 @@ When the user describes a metric, topic, or business object instead of a table:
    explicit fields and meaningful aliases, and disclose any limit or preview.
    Do not silently discard detail required for the user's comparison.
 5. Call `validate_sql_for_user` first.
+   Known validation failures retain fixed safe guidance and allowlisted
+   `failure_stage`, `probe_query_id`, `http_status`, `ck_error_code`,
+   `ck_error_name`, `elapsed_ms` and `retryable` diagnostics, including in receipt-only mode.
+   A type error such as `NO_COMMON_TYPE` requires correcting SQL; do not retry
+   unchanged SQL. `datasource_error` is an unclassified HTTP failure, not proof
+   of an outage. Use the probe ID for controlled log correlation; do not request
+   raw SQL/driver exceptions or credentials. Retryability permits a new
+   validation after addressing the condition, not automatic execution/replay.
+   `datasource_timeout` means the probe timed out, not an internal service bug.
+   A receipt with `omitted_issue_count` is incomplete problem detail: do not
+   infer that its displayed issue is the only reason validation failed.
    On current receipt-only hosts, a SQL validation rejection can appear as
    `protected_result_unavailable` because the host withholds detailed failure
    fields. First check the SQL against the confirmed source, table/column,
