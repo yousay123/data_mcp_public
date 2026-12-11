@@ -1,3 +1,4 @@
+import { cliModel, recordResponseModel } from './model-selection.js';
 import { randomUUID } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -25,7 +26,7 @@ function parts(value) {
 /** Convert only the generic inference protocol. Business values, tool schemas,
  * images and tool output remain task data; this is not a product workflow. */
 export function claudeChatRequest(payload, config) {
-  if (!payload || payload.model !== config.model || payload.stream !== true || !Array.isArray(payload.messages)) throw invalid();
+  if (!payload || payload.model !== cliModel(config) || payload.stream !== true || !Array.isArray(payload.messages)) throw invalid();
   const system = [];
   const collectSystem = content => {
     const blocks = parts(content);
@@ -104,7 +105,7 @@ export function claudeChatRequest(payload, config) {
     return { type: 'function', function: { name: tool.name, description: tool.description ?? '', parameters: tool.input_schema } };
   });
   if (!Number.isSafeInteger(payload.max_tokens) || payload.max_tokens < 1) throw invalid();
-  const request = { model: config.model, stream: true, stream_options: { include_usage: true }, messages,
+  const request = { ...(config.model === undefined ? {} : { model: config.model }), stream: true, stream_options: { include_usage: true }, messages,
     max_tokens: Math.min(payload.max_tokens, config.maxTokens ?? payload.max_tokens, config.tokenCap ?? payload.max_tokens),
     ...(tools?.length ? { tools } : {}),
     ...(config.temperature === undefined ? {} : { temperature: config.temperature }),
@@ -130,7 +131,7 @@ function imagePayload(request) {
 /** OpenAI SSE -> Anthropic SSE. Text streams immediately; tool argument chunks
  * are bounded and reassembled before closing the message. A truncated stream
  * never fabricates message_stop or a successful CLI result. */
-export function claudeMessageStream({ model, emit, onFirstContent = () => {} }) {
+export function claudeMessageStream({ model, emit, onFirstContent = () => {}, onModel = () => {} }) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let buffer = '', bytes = 0, started = false, finished = false, textStarted = false, index = 0, finishReason;
   let inputTokens = 0, outputTokens = 0;
@@ -146,6 +147,7 @@ export function claudeMessageStream({ model, emit, onFirstContent = () => {} }) 
     if (finished) throw invalid();
     if (value === '[DONE]') { finished = true; return; }
     const chunk = JSON.parse(value);
+    onModel(chunk.model);
     if (chunk.error) throw invalid();
     if (chunk.usage) {
       if (Number.isSafeInteger(chunk.usage.prompt_tokens) && chunk.usage.prompt_tokens >= 0) inputTokens = chunk.usage.prompt_tokens;
@@ -284,7 +286,7 @@ export async function handleClaudeInference(payload, res, context) {
       }
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       abortResponse = () => reject(!context.recoverableFailures);
-      const stream = claudeMessageStream({ model: config.model, onFirstContent: () => measurement.firstContent(),
+      const stream = claudeMessageStream({ model: cliModel(config), onModel: model => recordResponseModel(audit, model), onFirstContent: () => measurement.firstContent(),
         emit: (event, value) => { if (!res.destroyed) res.write(`event: ${event}\ndata: ${JSON.stringify(value)}\n\n`); } });
       response.on('data', chunk => { try { stream.push(chunk); } catch { reject(true); } });
       response.on('end', () => { if (ended) return; try { stream.finish(); imageRequest?.completed(); finish('completed'); res.end(); } catch { reject(true); } });

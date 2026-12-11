@@ -82,7 +82,7 @@ Python 服务的基础依赖由 `pyproject.toml` 安装：cryptography、fastapi
 | `DATA_MCP_RESULT_BINDING_HMAC_KEY` | 至少 32 字符的部署本地高熵密钥；不得跨机器随意复制或运行中更换 |
 | `DATA_MCP_RESULT_MODEL_ENDPOINT` | 内网模型的完整 Chat Completions endpoint，供分块与 Claude 正常推理调用；Codex 正常执行还访问同源 `/v1/responses`。不是外层主模型地址 |
 | `DATA_MCP_RESULT_MODEL_ALLOWED_HOSTS` | 上项精确 hostname 的逗号列表；不能写通配或借代理假 IP 绕过私网检查 |
-| `DATA_MCP_RESULT_MODEL` | 服务实际支持的精确 model name，不能只写别名猜测 |
+| `DATA_MCP_RESULT_MODEL` | 可选；配置时传精确模型名，未配置时对话和分词请求均不传 model，由推理服务选择部署模型。服务返回的模型名按现有白名单写入审计 response_model |
 | `DATA_MCP_RESULT_MODEL_API_KEY` | 内网服务要求认证时的裸 Key，仅私有 env；不填写 Bearer 前缀 |
 | `DATA_MCP_RESULT_MODEL_TOKENIZE_ENDPOINT` | 必须，同源 tokenizer；真实响应须提供 count 和 max_model_len |
 | `DATA_MCP_RESULT_CLI_KIND` | `codex` 或 `claude`；缺省为 `codex`，不从外层 Bot 类型或可执行文件名推断 |
