@@ -9,6 +9,9 @@ import { ResultStore } from '../src/mcp/result-store.js';
 import { resolveSignedAppTestProfile } from '../src/mcp/signed-app-profile.js';
 import { canonicalContext } from './test-result-context-fixture.mjs';
 import { claudeTestRuntime } from './claude-test-runtime.mjs';
+import { handleClaudeInference } from '../src/result-agent/claude-provider.js';
+import { createNativeTiming } from '../src/result-agent/native-timing.js';
+import { cliModel } from '../src/result-agent/model-selection.js';
 
 // Protocol-only CLI fixtures use the real bridge, tokenizer and audit, with
 // independently synthetic inputs/model names and no external inference service.
@@ -51,7 +54,38 @@ const server = createServer(async (req, res) => {
 await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
 try{
  const columns=[{name:'value',type:'String'}],base=`http://127.0.0.1:${server.address().port}`;
- for(const kind of ['codex','claude'])for(const selected of [undefined,'synthetic/requested-model']){
+ // Claude's whole-process sandbox is macOS-only. Test its HTTP bridge on
+ // every platform; additionally exercise the full CLI path where supported.
+ for(const selected of [undefined,'synthetic/requested-model']){
+  calls=[];
+  const audit={}, failures=[], requests=new Set(), finishers=new Set();
+  const config={model:selected,endpoint:new URL(base+'/v1/chat/completions'),apiKey:'SYNTHETIC_KEY',deadlineMs:Date.now()+15000};
+  const gateway=createServer(async(req,res)=>{
+   let text='';for await(const part of req)text+=part;
+   try{await handleClaudeInference(JSON.parse(text),res,{config,runtimeConfig:{value:()=>undefined},
+    check(){},audit,timing:createNativeTiming(),requests,finishers,fail:error=>failures.push(error.message)});}
+   catch{res.writeHead(500);res.end();}
+  });
+  await new Promise(resolve=>gateway.listen(0,'127.0.0.1',resolve));
+  try{
+   const response=await fetch(`http://127.0.0.1:${gateway.address().port}/v1/messages`,{
+    method:'POST',signal:AbortSignal.timeout(15000),body:JSON.stringify({model:cliModel(config),stream:true,max_tokens:64,
+     messages:[{role:'user',content:'Synthetic input.'}]})});
+   assert.equal(response.status,200);
+   const stream=await response.text();assert(stream.includes('message_stop'));
+   assert.deepEqual(failures,[]);assert.equal(calls.length,1);
+   assert.equal(Object.hasOwn(calls[0].body,'model'),selected!==undefined);
+   assert.equal(calls[0].body.model,selected);assert.equal(calls[0].authorization,'Bearer SYNTHETIC_KEY');
+   assert.equal(audit.responseModel,responseModel);
+   const store=new ResultStore({pluginHome:root,secret:'s'.repeat(32)});
+   store.audit({appId:'cli_synthetic',unionId:'on_synthetic',sessionId:'synthetic_session'},'om_synthetic','Synthetic question',1,'result_agent_succeeded',Date.now(),audit);
+   assert.equal(JSON.parse(readFileSync(store.auditPath,'utf8').trim().split('\n').at(-1)).response_model,responseModel);
+  }finally{
+   for(const finish of finishers)finish();for(const request of requests)request.destroy();
+   gateway.closeAllConnections();await new Promise(resolve=>gateway.close(resolve));
+  }
+ }
+ for(const kind of process.platform==='darwin'?['codex','claude']:['codex'])for(const selected of [undefined,'synthetic/requested-model']){
   calls=[];
   const values={...(kind==='claude'?claudeTestRuntime():{}),DATA_MCP_RESULT_CLI_KIND:kind,
    DATA_MCP_RESULT_CLI_BIN:cli,DATA_MCP_SERVICE_SOCKET_PATH:'/synthetic/socket',DATA_MCP_INTERNAL_AUTH_TOKEN:'SYNTHETIC_AUTH',
@@ -82,5 +116,5 @@ try{
   store.audit({appId:'cli_synthetic',unionId:'on_synthetic',sessionId:'synthetic_session'},'om_synthetic','Synthetic question',1,'result_agent_succeeded',Date.now(),{responseModel:model});
   assert(!Object.hasOwn(JSON.parse(readFileSync(store.auditPath,'utf8').trim().split('\n').at(-1)),'response_model'));
  }
- console.log('optional model: Codex/Claude bridge, chat/tokenize omission, explicit model, response audit and signed profiles passed');
+ console.log('optional model: cross-platform Claude HTTP bridge, supported CLI paths, chat/tokenize omission, explicit model, response audit and signed profiles passed');
 }finally{server.closeAllConnections();await new Promise(resolve=>server.close(resolve));rmSync(root,{recursive:true,force:true});}
