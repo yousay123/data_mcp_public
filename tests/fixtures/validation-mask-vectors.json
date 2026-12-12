@@ -1,0 +1,207 @@
+[
+  {
+    "name": "scalar CAST conversion",
+    "sql": "SELECT CAST((SELECT sample_value FROM synthetic.events) AS Int32)",
+    "error": "Code: 6. DB::Exception: Cannot parse string 'SYNTH_CAST_VALUE' as Int32 while executing CAST(sample_value, Int32)",
+    "absent": [
+      "SYNTH_CAST_VALUE"
+    ],
+    "present": [
+      "Int32",
+      "sample_value"
+    ]
+  },
+  {
+    "name": "custom throwIf unquoted",
+    "sql": "SELECT throwIf(sample_flag, sample_message) FROM synthetic.events",
+    "error": "Code: 395. DB::Exception: SYNTH_THROW_MESSAGE while executing throwIf(sample_flag)",
+    "absent": [
+      "SYNTH_THROW_MESSAGE"
+    ],
+    "present": [
+      "throwIf",
+      "sample_flag"
+    ]
+  },
+  {
+    "name": "custom Unicode throwIf",
+    "sql": "SELECT throwIf(sample_flag, sample_message) FROM synthetic.events",
+    "error": "DB::Exception: 合成中文隐私值甲 while executing throwIf(sample_flag)",
+    "absent": [
+      "合成中文隐私值甲"
+    ],
+    "present": [
+      "throwIf"
+    ]
+  },
+  {
+    "name": "parseDateTime unquoted",
+    "sql": "SELECT parseDateTime(sample_value) FROM synthetic.events",
+    "error": "Cannot parse input: SYNTH_DATE_VALUE while executing parseDateTime(sample_value)",
+    "absent": [
+      "SYNTH_DATE_VALUE"
+    ],
+    "present": [
+      "parseDateTime",
+      "sample_value"
+    ]
+  },
+  {
+    "name": "toDate numeric datetime",
+    "sql": "SELECT toDate(sample_value) FROM synthetic.events",
+    "error": "Cannot parse input: 2099-07-19T12:34:56Z while executing toDate(sample_value)",
+    "absent": [
+      "2099",
+      "07-19",
+      "12:34:56"
+    ],
+    "present": [
+      "toDate"
+    ]
+  },
+  {
+    "name": "IN numeric literal echo",
+    "sql": "SELECT sample_amount IN (31.75, 42) FROM synthetic.events",
+    "error": "Cannot compare sample_amount String with Float64 value 31.75 in (31.75, 42)",
+    "absent": [
+      "31.75",
+      "42"
+    ],
+    "present": [
+      "String",
+      "Float64",
+      "sample_amount"
+    ]
+  },
+  {
+    "name": "comparison and new type diagnostic",
+    "sql": "SELECT sample_amount = 31.75 FROM synthetic.events",
+    "error": "There is no supertype for types String, Float64 because some of them are String and some of them are not",
+    "absent": [],
+    "present": [
+      "String",
+      "Float64",
+      "supertype"
+    ]
+  },
+  {
+    "name": "three quote styles",
+    "sql": "SELECT sample_value FROM synthetic.events",
+    "error": "Cannot parse 'SYNTH_SINGLE' with \"SYNTH_DOUBLE\" and `SYNTH_BACKTICK`",
+    "absent": [
+      "SYNTH_SINGLE",
+      "SYNTH_DOUBLE",
+      "SYNTH_BACKTICK"
+    ],
+    "present": [
+      "Cannot",
+      "parse"
+    ]
+  },
+  {
+    "name": "numeric hex and UUID",
+    "sql": "SELECT sample_value FROM synthetic.events",
+    "error": "Cannot parse 0xdecafbad abcdef0123456789 12345678-1234-4234-8234-123456789abc -31.75e+2",
+    "absent": [
+      "decafbad",
+      "abcdef0123456789",
+      "12345678",
+      "31.75"
+    ],
+    "present": [
+      "Cannot",
+      "parse"
+    ]
+  },
+  {
+    "name": "first sentence and stack",
+    "sql": "SELECT sample_value FROM synthetic.events",
+    "error": "Cannot parse input. SYNTH_SECOND_SENTENCE Stack trace: SYNTH_STACK\nSYNTH_NEWLINE",
+    "absent": [
+      "SYNTH_SECOND_SENTENCE",
+      "Stack",
+      "SYNTH_STACK",
+      "SYNTH_NEWLINE"
+    ],
+    "present": [
+      "Cannot",
+      "parse"
+    ]
+  },
+  {
+    "name": "SQL literal is not an identifier",
+    "sql": "SELECT sample_value FROM synthetic.events WHERE sample_value = 'SYNTH_LITERAL_WORD' -- SYNTH_COMMENT_WORD\n/* SYNTH_BLOCK_WORD */",
+    "error": "Cannot parse SYNTH_LITERAL_WORD SYNTH_COMMENT_WORD SYNTH_BLOCK_WORD at sample_value",
+    "absent": [
+      "SYNTH_LITERAL_WORD",
+      "SYNTH_COMMENT_WORD",
+      "SYNTH_BLOCK_WORD"
+    ],
+    "present": [
+      "sample_value"
+    ]
+  },
+  {
+    "name": "nested comment and dollar literal",
+    "sql": "SELECT sample_value /* outer /* SYNTH_NESTED */ still comment */ FROM synthetic.events WHERE sample_value = $tag$SYNTH_DOLLAR$tag$",
+    "error": "Cannot parse SYNTH_NESTED SYNTH_DOLLAR at sample_value",
+    "absent": [
+      "SYNTH_NESTED",
+      "SYNTH_DOLLAR"
+    ],
+    "present": [
+      "sample_value"
+    ]
+  },
+  {
+    "name": "current SQL context only",
+    "sql": "SELECT current_field FROM synthetic.events",
+    "error": "Unknown identifier previous_field while executing current_field",
+    "absent": [
+      "previous_field"
+    ],
+    "present": [
+      "current_field"
+    ]
+  },
+  {
+    "name": "unterminated escaped quote",
+    "sql": "SELECT sample_value FROM synthetic.events",
+    "error": "Cannot parse 'SYNTH_UNCLOSED\\'STILL_PRIVATE",
+    "absent": [
+      "SYNTH_UNCLOSED",
+      "STILL_PRIVATE"
+    ],
+    "present": [
+      "Cannot",
+      "parse"
+    ]
+  },
+  {
+    "name": "numeric sentence ending",
+    "sql": "SELECT sample_value",
+    "error": "Cannot parse 7. String SYNTH_NEXT_SENTENCE",
+    "absent": [
+      "7",
+      "String",
+      "SYNTH_NEXT_SENTENCE"
+    ],
+    "present": [
+      "Cannot",
+      "parse"
+    ]
+  },
+  {
+    "name": "Unicode sentence ending",
+    "sql": "SELECT sample_value",
+    "error": "合成值。String SYNTH_NEXT_SENTENCE",
+    "absent": [
+      "合成值",
+      "String",
+      "SYNTH_NEXT_SENTENCE"
+    ],
+    "present": [
+      "redacted"
+    ]
+  }
+]

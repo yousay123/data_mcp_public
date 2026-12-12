@@ -38,30 +38,22 @@ const validationIssue = {code:'sql_error',severity:'error',ck_error_name:'NO_COM
   probe_query_id:`metadata_probe_query_${'ef'.repeat(16)}`,failure_stage:'query_access_probe',
   message:'SYNTHETIC_PRIVATE_DRIVER',suggested_action:'SYNTHETIC_PRIVATE_DRIVER'};
 const validationReceipt=publicBody('validate_sql_for_user',{status:'validation_error',issues:[validationIssue]});
-assert.equal(validationReceipt.error_code,'sql_error');
-assert.equal(validationReceipt.issues[0].ck_error_code,386);
-assert.equal(validationReceipt.issues[0].probe_query_id,validationIssue.probe_query_id);
-assert.equal(validationReceipt.issues[0].retryable,false);
-assert.equal(validationReceipt.issues[0].elapsed_ms,125);
+const {masked_message:validationMessage,...validationFields}=validationReceipt;
+assert.deepEqual(validationFields,{status:'validation_error',issue_codes:['sql_error'],ck_error_code:386,ck_error_name:'NO_COMMON_TYPE',retryable:false});
+assert.equal(typeof validationMessage,'string');assert(validationMessage.length>0);
 assert(!JSON.stringify(validationReceipt).includes('SYNTHETIC_PRIVATE_DRIVER'));
 const mixedValidation=publicBody('validate_sql_for_user',{status:'validation_error',issues:[
   {code:'unknown_table',message:'SYNTHETIC_PRIVATE_SCHEMA'},validationIssue,
 ]});
-assert.equal(mixedValidation.error_code,'sql_validation_failed');
-assert.equal(mixedValidation.omitted_issue_count,1);
-assert.equal(mixedValidation.issues.length,1);
-assert(!JSON.stringify(mixedValidation).includes('SYNTHETIC_PRIVATE_SCHEMA'));
+assert.deepEqual(mixedValidation,{status:'validation_error'},'unsupported issue classes must fail closed');
+const multiple=publicBody('validate_sql_for_user',{status:'validation_error',issues:[
+  validationIssue,{code:'permission_denied',retryable:false},
+]});
+assert.deepEqual(multiple.issue_codes,['permission_denied','sql_error']);
+assert.equal(typeof multiple.masked_message,'string');assert(multiple.masked_message.length>0);
 const truncatedValidation=publicBody('validate_sql_for_user',{status:'validation_error',
   omitted_issue_count:5,issues:Array.from({length:20},()=>validationIssue)});
-assert.equal(truncatedValidation.error_code,'sql_validation_failed');
-assert.equal(truncatedValidation.omitted_issue_count,5);
-assert.equal(truncatedValidation.issues.length,20);
-for(const invalidCount of [-1,'5',Infinity,1.5,1000001]){
-  const result=publicBody('validate_sql_for_user',{status:'validation_error',
-    omitted_issue_count:invalidCount,issues:[validationIssue]});
-  assert.equal(result.error_code,'sql_error');
-  assert(!Object.hasOwn(result,'omitted_issue_count'));
-}
+assert.deepEqual(truncatedValidation,{status:'validation_error'},'unknown omitted reasons must not be relabelled');
 const resultTools = ['deliver_query_result_for_user', 'continue_query_result_for_user',
   'get_query_delivery_status_for_user', 'inspect_registered_resources_for_user',
   'run_query_for_user'];

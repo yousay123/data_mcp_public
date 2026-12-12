@@ -13,7 +13,7 @@ import {inspectRegisteredResources} from './registered-resource-inspection.js';
 import { safeNativeTiming } from '../result-agent/native-timing.js';
 import { requestServiceJson } from './service-transport.js';
 import { sanitizeMetadataSearchResult } from './metadata-search-result.js';
-import { safeValidationDiagnostics, validationExceptionGuidance } from './validation-diagnostics.js';
+import { safeValidationDiagnostics, validationExceptionGuidance, validationFailureReceipt } from './validation-diagnostics.js';
 import { analysisOutcomeFor } from './analysis-outcome.js';
 import { RESULT_PREPARATION_BUDGET_MS, RESULT_TOOL_TIMEOUT_MS } from '../result-agent/execution-budget.js';
 import { safePlanningAudit, safeCompressionOutcome } from './planning-audit.js';
@@ -422,9 +422,8 @@ function callerDiagnostic(caller) {
 function isTrustedHumanOrSchedule(caller) {
   const scheduleSource = caller.callerSource === 'schedule_creator';
   const senderType = caller.senderType;
-  // `schedule_creator` is the forward-compatible Botmux scheduled-turn leg.
-  // On the current Barry host it is unreachable until the runtime includes the
-  // upstream commits that inject caller source/task id.
+  // The host injects source/task identifiers for scheduled turns. Binding and
+  // current-run authority remain enforced by the dedicated binding/host gates.
   return senderType === 'user' || (scheduleSource && !!caller.taskId);
 }
 
@@ -511,7 +510,7 @@ function collapsedValidationDetail(caller) {
 // These service issue classes can contain raw parser/driver exceptions. Keep
 // actionable fixed guidance, while preserving controlled table/partition
 // diagnostics such as missing_partition_filter and unknown_table.
-function sanitizeValidationResult(body) {
+function sanitizeValidationResult(body, sql, includeMaskedMessage = false) {
   if (!body || body.status !== 'success') {
     const sourceIssues = Array.isArray(body?.issues) ? body.issues : [];
     const issues = sourceIssues.slice(0, 20).flatMap(issue => {
@@ -520,11 +519,13 @@ function sanitizeValidationResult(body) {
           ? issue.code : null;
         if (!code) return [];
         const guidance = validationExceptionGuidance(issue);
+        const diagnostics = safeValidationDiagnostics(issue, sql);
+        if (!includeMaskedMessage) delete diagnostics.masked_message;
         return [{
           code,
           severity: typeof issue.severity === 'string' && /^[a-z]{1,20}$/.test(issue.severity)
             ? issue.severity : 'error',
-          ...safeValidationDiagnostics(issue),
+          ...diagnostics,
           ...(guidance || {
             ...(typeof issue.message === 'string' && issue.message.length <= 500 ? {message:issue.message} : {}),
             ...(typeof issue.suggested_action === 'string' && issue.suggested_action.length <= 500 ? {suggested_action:issue.suggested_action} : {}),
@@ -1704,7 +1705,8 @@ async function callDataMcpService(kind, caller, args, runtimeConfig) {
   }
   if (kind === 'validate') {
     return isTrustedHumanOrSchedule(caller)
-      ? sanitizeValidationResult(body)
+      ? (modelEgressContext.getStore()?.protected && body?.status !== 'success'
+        ? validationFailureReceipt(body) : sanitizeValidationResult(body, args.sql, dataMcpModelMode() === 'single'))
       : redactSchemaDetailsForUntrustedCaller(body, caller);
   }
   return body;

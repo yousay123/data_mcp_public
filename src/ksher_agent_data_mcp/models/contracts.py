@@ -1,7 +1,7 @@
 from enum import StrEnum
 from typing import Any, TypeAlias
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class Status(StrEnum):
@@ -137,6 +137,8 @@ class ValidationIssue(BaseModel):
     ck_error_name: str | None = None
     retryable: bool | None = None
     elapsed_ms: int | None = None
+    masked_message: str | None = None
+    _probe_audit: dict[str, Any] | None = PrivateAttr(default=None)
 
 
 class SqlValidationResult(BaseModel):
