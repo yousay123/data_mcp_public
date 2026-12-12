@@ -38,6 +38,11 @@ try {
   assert.equal(useProtectedHostDelivery(caller, 'legacy'), false);
   assert.throws(() => useProtectedHostDelivery({ ...caller, hostCapabilities: [] }, 'receipt-only'), /host_required/);
   assert.throws(() => useProtectedHostDelivery(caller, 'other'), /invalid_result_delivery_policy/);
+  const scheduled={...caller,senderType:'bot',callerSource:'schedule_creator',taskId:'abc01234',turnId:'schedule:abc01234:11111111-1111-4111-8111-111111111111'};
+  assert.equal(prepareHostResultDelivery(scheduled,delivery,home)._meta.botmuxHostDelivery.markdown,delivery.markdown);
+  for(const change of [{callerSource:undefined},{taskId:'other'},{turnId:'om_forged'},{turnId:'schedule:abc01234:'}]){
+    assert.throws(()=>prepareHostResultDelivery({...scheduled,...change},delivery,home),/identity_rejected/);
+  }
   for (const change of [{ senderType: 'bot' }, { source: 'prompt' }, { requestUserUnionId: '' }, { taskId: 'schedule' }, { turnId: '../other' }]) {
     assert.throws(() => prepareHostResultDelivery({ ...caller, ...change }, delivery, home), /identity_rejected/);
   }

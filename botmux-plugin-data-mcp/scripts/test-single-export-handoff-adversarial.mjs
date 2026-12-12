@@ -403,7 +403,7 @@ if (process.argv[2] === '--restart') {
       const guard = "if (current.dev !== outboundStat.dev || current.ino !== outboundStat.ino) throw new Error('export_directory_changed');";
       assert.equal(original.split(guard).length, 2, 'inode guard seam changed; update isolated mutation');
       const copy = join(root, 'mutant'); fs.mkdirSync(copy, { mode: 0o700 });
-      fs.copyFileSync(resolve(dirname(sourcePath), 'user-failure-delivery.js'), join(copy, 'user-failure-delivery.js'));
+      for (const dependency of ['user-failure-delivery.js', 'scheduled-caller.js']) fs.copyFileSync(resolve(dirname(sourcePath), dependency), join(copy, dependency));
       fs.writeFileSync(join(copy, 'package.json'), '{"type":"module"}', { mode: 0o600 });
       const mutantPath = join(copy, 'query-excel-export.js');
       fs.writeFileSync(mutantPath, original.replace(guard, ''), { mode: 0o600 });
@@ -437,7 +437,7 @@ if (process.argv[2] === '--restart') {
       },
       {
         name: 'scheduled sender enum',
-        remove: "    && ['user', 'bot'].includes(caller.senderType)\n",
+        remove: "    && (!agentHandoff || ['user', 'bot'].includes(caller.senderType))\n",
         probes: ['app', undefined].map(senderType => async prepare => {
           const test = setup({ ...schedule, senderType });
           failed(await prepare(test.input)); assert.equal(test.calls(), 0);
@@ -491,7 +491,7 @@ if (process.argv[2] === '--restart') {
       const original = fs.readFileSync(sourcePath, 'utf8');
       assert.equal(original.split(guard.remove).length, 2, `${guard.name} mutation seam changed`);
       const copy = join(root, `mutant-${randomUUID()}`); fs.mkdirSync(copy, { mode: 0o700 });
-      fs.copyFileSync(resolve(dirname(sourcePath), 'user-failure-delivery.js'), join(copy, 'user-failure-delivery.js'));
+      for (const dependency of ['user-failure-delivery.js', 'scheduled-caller.js']) fs.copyFileSync(resolve(dirname(sourcePath), dependency), join(copy, dependency));
       fs.writeFileSync(join(copy, 'package.json'), '{"type":"module"}', { mode: 0o600 });
       const mutantPath = join(copy, 'query-excel-export.js');
       try {

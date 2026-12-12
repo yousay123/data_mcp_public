@@ -94,11 +94,30 @@ try {
   assert.equal(JSON.parse(protectedRefusal.content[0].text).error_code, 'export_host_identity_required');
   assert.equal(protectedRefusal._meta, undefined);
   assert.equal(runs, beforeProtectedRefusal);
-  const protectedInput = setup('明细导出_20261130-20261202.xlsx');
+  const protectedInput = setup('合成导出_20010101-20010102.xlsx');
   const protectedResult = await prepareQueryExcelExport({ ...protectedInput.input, protectedDelivery: true, caller: { ...caller, hostCapabilities: [...caller.hostCapabilities, 'result_delivery_receipt_only_v1'] } });
   assert.equal(protectedResult._meta.botmuxHostDelivery.readPolicy, 'receipt-only'); safeContent(protectedResult);
   assert.equal(protectedResult._meta.botmuxHostDelivery.files[0].name, protectedInput.input.args.filename);
   assert(!JSON.stringify(protectedResult.content).includes(protectedInput.input.args.filename));
+  const scheduledHost=setup();
+  const scheduledCaller={...caller,senderType:'bot',callerSource:'schedule_creator',taskId:'abc01234',
+    turnId:'schedule:abc01234:11111111-1111-4111-8111-111111111111',hostCapabilities:[...caller.hostCapabilities,'result_delivery_receipt_only_v1']};
+  Object.assign(scheduledHost.receipt,{sender_type:'bot',turn_id:scheduledCaller.turnId,caller_source:'schedule_creator',task_id:scheduledCaller.taskId});scheduledHost.persist();
+  const scheduledInput={...scheduledHost.input,caller:scheduledCaller,protectedDelivery:true};
+  const hostResult=await prepareQueryExcelExport(scheduledInput);safeContent(hostResult);
+  assert.equal(JSON.parse(hostResult.content[0].text).status,'submitted');
+  assert.equal(hostResult._meta.botmuxHostDelivery.readPolicy,'receipt-only');
+  assert(hostResult._meta.botmuxHostDelivery.files[0].path.startsWith(join(scheduledInput.pluginHome,'outbound')+'/'));
+  assert.deepEqual(readFileSync(hostResult._meta.botmuxHostDelivery.files[0].path),bytes);
+  const runsBeforeReplay=runs;await prepareQueryExcelExport(scheduledInput);assert.equal(runs,runsBeforeReplay);
+  const scheduledFailure=setup();scheduledFailure.input.execute=async()=>({status:'error',error_code:'permission_denied',message:'SYNTHETIC_PRIVATE_EXPORT_FAILURE'});
+  const failedHost=await prepareQueryExcelExport({...scheduledFailure.input,caller:scheduledCaller,protectedDelivery:true});
+  assert.equal(JSON.parse(failedHost.content[0].text).status,'submitted');assert.equal(failedHost._meta.botmuxHostDelivery.readPolicy,'receipt-only');
+  assert(!JSON.stringify(failedHost.content).includes('SYNTHETIC_PRIVATE_EXPORT_FAILURE'));assert(!failedHost._meta.botmuxHostDelivery.files);
+  for(const change of [{callerSource:undefined},{taskId:'other'},{turnId:'schedule:abc01234:'}]){
+    const invalid=setup(),before=runs;
+    assert.equal(JSON.parse((await prepareQueryExcelExport({...invalid.input,caller:{...scheduledCaller,...change},protectedDelivery:true})).content[0].text).error_code,'export_host_identity_required');assert.equal(runs,before);
+  }
   for (const scheduled of [false, true]) {
     const test = setup();
     const attachments = join(root, `agent-attachments-${seq}`); mkdirSync(attachments, { mode: 0o755 });
@@ -139,7 +158,7 @@ try {
   });
   await new Promise(resolve => service.listen(0, '127.0.0.1', resolve));
   for (const [mode, protectedMode, scheduled] of [['single', false, false], ['single', false, true], ['dual', false, false], ['dual', true, false]]) {
-    const test = setup('明细导出_20261130-20261202.xlsx'); serviceResult = test.body;
+    const test = setup('合成导出_20010101-20010102.xlsx'); serviceResult = test.body;
     const attachments = join(test.input.pluginHome, 'attachments'); mkdirSync(attachments, { mode: 0o700 });
     const envFile = join(test.input.pluginHome, 'host.env'); writeFileSync(envFile, '', { mode: 0o600 });
     const env = { ...process.env };
