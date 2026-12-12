@@ -22,7 +22,7 @@ const service=createServer((req,res)=>{
   });
 });
 await new Promise(resolve=>service.listen(0,'127.0.0.1',resolve));
-async function call(config, callerOverrides={}) {
+async function call(config, callerOverrides={}, sql='SELECT 1') {
   const child=spawn(process.execPath,[entry],{env:{...process.env,
     BOTMUX_PLUGIN_HOME:root,BOTMUX_SESSION_ID:'transport_unit_session',DATA_MCP_MODEL_MODE:'dual',
     KSHER_AGENT_DATA_MCP_ENV_FILE:envFile,...config},stdio:['pipe','pipe','pipe']});
@@ -37,7 +37,7 @@ async function call(config, callerOverrides={}) {
         const message=JSON.parse(buffer.slice(0,at));resolve(JSON.parse(message.result.content[0].text));
       }});
       child.stdin.end(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'validate_sql_for_user',
-        arguments:{sql:'SELECT 1',datasource:'tchouse-c'},_meta:{botmuxTrustedCaller:{senderType:'user',
+        arguments:{sql,datasource:'tchouse-c'},_meta:{botmuxTrustedCaller:{senderType:'user',
           requestUserOpenId:'ou_unit',requestUserUnionId:'on_unit',requestLarkAppId:'cli_unit',turnId:'om_unit',...callerOverrides}}}})+'\n');
     });
   } finally {clearTimeout(timer);child.kill('SIGKILL');await closed;}
@@ -65,22 +65,37 @@ try {
       ['resource_limit_exceeded','TOO_MANY_SIMULTANEOUS_QUERIES',true],
       ['datasource_unreachable',undefined,true],
       ['datasource_timeout',undefined,true],
-      ['datasource_error',privateMarker,false],
+      ['datasource_error','invalid name',false],
     ]){
       diagnosticResponse={status:'validation_error',rows:[privateMarker],tables:[privateMarker],issues:[{
         code,severity:'error',message:privateMarker,suggested_action:privateMarker,
         failure_stage:'query_access_probe',probe_query_id:probeId,http_status:500,
-        ck_error_code:386,ck_error_name:name,retryable:true,elapsed_ms:125,
+        ck_error_code:386,ck_error_name:name,retryable,elapsed_ms:125,
+        masked_message:'Unknown identifier synthetic_field compared with SYNTHETIC_PRIVATE_UNQUOTED 中文值 73.25',
+        _probe_audit:{response_body:privateMarker},
       }]};
       const result=await call({DATA_MCP_MODEL_MODE:mode==='single'?'single':'dual',
         DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:url+'/diagnostics'},
       mode==='receipt-only'?{hostCapabilities:['result_delivery_receipt_only_v1']}:{});
+      if(mode==='receipt-only'){
+        if(name==='invalid name')assert.deepEqual(result,{status:'validation_error'});
+        else {
+          assert.deepEqual(result.issue_codes,[code]);assert.equal(result.ck_error_code,386);
+          assert.equal(result.ck_error_name,name);assert.equal(result.retryable,retryable);
+          assert(!Object.hasOwn(result,'issues'));assert(!Object.hasOwn(result,'probe_query_id'));
+          assert(!result.masked_message.includes('SYNTHETIC_PRIVATE_UNQUOTED'));
+        }
+        assert(!JSON.stringify(result).includes(privateMarker));
+        continue;
+      }
       assert.equal(result.error_code,code);
       assert.equal(result.issues[0].probe_query_id,probeId);
       assert.equal(result.issues[0].ck_error_code,386);
       assert.equal(result.issues[0].retryable,retryable);
       assert.equal(result.issues[0].elapsed_ms,125);
-      assert.equal(result.issues[0].ck_error_name,name===privateMarker?undefined:name);
+      assert.equal(result.issues[0].ck_error_name,name==='invalid name'?undefined:name);
+      if(mode==='single')assert.equal(typeof result.issues[0].masked_message,'string');
+      else assert(!Object.hasOwn(result.issues[0],'masked_message'),'dual without protected delivery must not expose lexical text');
       assert(!JSON.stringify(result).includes(privateMarker));
     }
     diagnosticResponse={status:'validation_error',issues:[
@@ -90,12 +105,8 @@ try {
     const multiple=await call({DATA_MCP_MODEL_MODE:mode==='single'?'single':'dual',
       DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:url+'/diagnostics'},
     mode==='receipt-only'?{hostCapabilities:['result_delivery_receipt_only_v1']}:{});
-    assert.equal(multiple.error_code,'sql_validation_failed');
-    assert.equal(multiple.issues.length,mode==='receipt-only'?1:2);
-    if(mode==='receipt-only'){
-      assert.equal(multiple.omitted_issue_count,1);
-      assert(!JSON.stringify(multiple).includes(privateMarker));
-    }
+    if(mode==='receipt-only')assert.deepEqual(multiple,{status:'validation_error'});
+    else {assert.equal(multiple.error_code,'sql_validation_failed');assert.equal(multiple.issues.length,2);}
     for(const known of [true,false]){
       diagnosticResponse={status:'validation_error',issues:Array.from({length:25},()=>({
         code:known?'sql_error':'unknown_table',severity:'error',message:privateMarker,
@@ -104,9 +115,9 @@ try {
       const truncated=await call({DATA_MCP_MODEL_MODE:mode==='single'?'single':'dual',
         DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:url+'/diagnostics'},
       mode==='receipt-only'?{hostCapabilities:['result_delivery_receipt_only_v1']}:{});
-      if(mode==='receipt-only'&&!known){
-        assert.equal(truncated.omitted_issue_count,25);
-        assert(!truncated.issues);
+      if(mode==='receipt-only'){
+        if(known){assert.deepEqual(truncated.issue_codes,['sql_error']);assert(!truncated.issues);}
+        else assert.deepEqual(truncated,{status:'validation_error'});
       }else{
         assert.equal(truncated.error_code,'sql_validation_failed');
         assert.equal(truncated.issues.length,20);
@@ -114,6 +125,23 @@ try {
       }
       if(mode==='receipt-only')assert(!JSON.stringify(truncated).includes(privateMarker));
     }
+  }
+  diagnosticResponse={status:'validation_error',issues:[{code:'sql_error',ck_error_name:'NO_COMMON_TYPE',ck_error_code:386,retryable:false,
+    masked_message:'String Float64 Decimal synthetic_identifier'}]};
+  const legacyDual=await call({DATA_MCP_MODEL_MODE:'dual',DATA_MCP_RESULT_DELIVERY_READ_POLICY:'legacy',
+    DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:url+'/diagnostics'});
+  assert.equal(legacyDual.issues[0].ck_error_name,'NO_COMMON_TYPE');
+  assert(!Object.hasOwn(legacyDual.issues[0],'masked_message'),'dual legacy policy must not expose lexical text');
+  const receiptConfig={DATA_MCP_MODEL_MODE:'dual',DATA_MCP_SERVICE_SOCKET_PATH:'disabled',DATA_MCP_VALIDATE_SQL_ENDPOINT:url+'/diagnostics'};
+  const protectedCaller={hostCapabilities:['result_delivery_receipt_only_v1']};
+  diagnosticResponse={status:'validation_error',issues:[{code:'sql_error',ck_error_name:'NO_COMMON_TYPE',ck_error_code:386,retryable:false}]};
+  const canonical=await call(receiptConfig,protectedCaller);
+  for(const encoded of ['$%&#:;<=@*+,-/(): while executing String.',
+    'String Float64 Decimal UInt64 cast sum count Date Tuple','Unknown identifier SYNTH_DICT_B']){
+    diagnosticResponse={status:'validation_error',issues:[{code:'sql_error',ck_error_name:'NO_COMMON_TYPE',ck_error_code:386,retryable:false,
+      masked_message:encoded,message:encoded,suggested_action:encoded,_probe_audit:{response_body:encoded}}]};
+    const protectedResult=await call(receiptConfig,protectedCaller,'SELECT 1 AS SYNTH_DICT_A,2 AS SYNTH_DICT_B');
+    assert.deepEqual(protectedResult,canonical,'upstream words and submitted aliases cannot choose protected summary text');
   }
   diagnosticResponse={status:'validation_error',issues:[{code:'sql_error',severity:'error',
     probe_query_id:probeId,ck_error_name:'NO_COMMON_TYPE',message:privateMarker}]};

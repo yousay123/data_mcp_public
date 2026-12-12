@@ -12,8 +12,8 @@ from ksher_agent_data_mcp.config import Settings
 from ksher_agent_data_mcp.db.query_executor import (
     execute_clickhouse_json,
     parse_clickhouse_jdbc_url,
-    sanitize_clickhouse_error,
 )
+from ksher_agent_data_mcp.db.validation_message import mask_validation_message
 from ksher_agent_data_mcp.metadata.catalog import (
     MetadataAccessDenied,
     MetadataCatalog,
@@ -73,14 +73,20 @@ CLICKHOUSE_SQL_ERROR_NAMES = frozenset(
     }
 )
 
-CLICKHOUSE_ERROR_NAME_PATTERN = re.compile(r"\(([A-Z][A-Z0-9_]+)\)(?=\s*(?:\(version\b|$))")
+# Only the terminal engine trailer is metadata. Earlier lines and parentheses
+# may be values emitted by SQL; never promote them into structural fields.
+CLICKHOUSE_ERROR_NAME_PATTERN = re.compile(
+    r"\(([A-Z][A-Z0-9_]{0,63})\)[ \t]+\(version[ \t]+"
+    r"[0-9]+(?:\.[0-9A-Za-z_-]+){1,6}"
+    r"(?:[ \t]+\([A-Za-z0-9 ._-]{1,64}\))?\)[ \t\r\n]*\Z"
+)
 CLICKHOUSE_RESOURCE_ERROR_NAMES = frozenset(
     {
         "MEMORY_LIMIT_EXCEEDED", "TOO_MANY_SIMULTANEOUS_QUERIES",
         "TIMEOUT_EXCEEDED", "TOO_SLOW", "QUOTA_EXCEEDED", "TOO_MANY_ROWS_OR_BYTES",
     }
 )
-CLICKHOUSE_ERROR_CODE_PATTERN = re.compile(r"^TChouse-C HTTP \d{3}: Code:\s*(\d{1,6})\.")
+CLICKHOUSE_ERROR_CODE_PATTERN = re.compile(r"^TChouse-C HTTP \d{3}: Code:\s*([+-]?\d{1,16})\.")
 
 BLOCKED_READONLY_EXPRESSIONS = (
     exp.Delete,
@@ -283,7 +289,7 @@ class SqlGuard:
             return self._finish(datasource, None, tables, columns, issues)
 
         if self._should_probe_query_access(credential):
-            query_access_issues = self._probe_query_access(expression, credential)
+            query_access_issues = self._probe_query_access(expression, credential, sql)
             if query_access_issues:
                 return self._finish(datasource, None, tables, columns, query_access_issues)
             table_metas = {table: _minimal_table_meta(table) for table in tables}
@@ -422,6 +428,7 @@ class SqlGuard:
         self,
         expression: exp.Expression,
         credential: CredentialRef,
+        sql_context: str | None = None,
     ) -> list[ValidationIssue]:
         target = parse_clickhouse_jdbc_url(credential.jdbc_url)
         probe_sql = f"SELECT * FROM ({self._normalize_sql(expression)}) AS _mcp_query_probe LIMIT 0"
@@ -435,7 +442,10 @@ class SqlGuard:
                 timeout_seconds=min(self.settings.query_timeout_seconds, 15),
             )
         except HTTPError as exc:
-            issue = _read_probe_http_error(exc, target.password, probe_query_id)
+            issue = _read_probe_http_error(
+                exc, target.password, probe_query_id,
+                sql_context if sql_context is not None else self._normalize_sql(expression),
+            )
         except TimeoutError:
             issue = _connection_probe_issue(probe_query_id, timeout=True)
         except URLError as exc:
@@ -677,12 +687,14 @@ def _has_unsafe_system_users_projection(expression: exp.Expression) -> bool:
     return False
 
 
-def _read_probe_http_error(exc: HTTPError, password: str, probe_query_id: str) -> ValidationIssue:
+def _read_probe_http_error(
+    exc: HTTPError, password: str, probe_query_id: str, sql_context: str | None,
+) -> ValidationIssue:
     # HTTPError exposes a response stream. Reading its error body can itself
     # time out or disconnect; exceptions inside an except block do not flow
     # through the sibling transport handlers in _probe_query_access.
     try:
-        message = sanitize_clickhouse_error(exc, password)
+        raw = exc.read(16385)
     except TimeoutError:
         issue = _connection_probe_issue(probe_query_id, timeout=True)
     except (URLError, ConnectionError) as read_error:
@@ -695,10 +707,26 @@ def _read_probe_http_error(exc: HTTPError, password: str, probe_query_id: str) -
             message, http_status=exc.code, probe_query_id=probe_query_id,
         )
     else:
-        return _classify_clickhouse_probe_error(
-            message, http_status=exc.code, probe_query_id=probe_query_id,
+        text = raw[:16384].decode("utf-8", errors="replace")
+        if password:
+            text = text.replace(password, "[redacted]")
+        complete = len(raw) <= 16384
+        length = exc.headers.get("Content-Length") if exc.headers else None
+        if length is not None:
+            complete = complete and length.isdecimal() and len(raw) == int(length)
+        try:
+            raw.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            complete = False
+        issue = _classify_clickhouse_probe_error(
+            f"TChouse-C HTTP {exc.code}: {text.strip()}" if complete else "",
+            http_status=exc.code, probe_query_id=probe_query_id,
         )
+        issue.masked_message = mask_validation_message(text, sql_context) if complete else None
+        issue._probe_audit = {"response_body": text, "body_complete": complete}
+        return issue
     issue.http_status = exc.code
+    issue._probe_audit = {"body_complete": False, "body_read_failed": True}
     return issue
 
 
@@ -725,18 +753,12 @@ def _classify_clickhouse_probe_error(
 ) -> ValidationIssue:
     error_name = _clickhouse_error_name(message)
     code_match = CLICKHOUSE_ERROR_CODE_PATTERN.match(message)
-    known_names = (
-        CLICKHOUSE_PERMISSION_ERROR_NAMES | CLICKHOUSE_SQL_ERROR_NAMES
-        | CLICKHOUSE_RESOURCE_ERROR_NAMES
-    )
     diagnostics = {
         "failure_stage": "query_access_probe",
         "probe_query_id": probe_query_id,
         "http_status": http_status,
-        "ck_error_code": int(code_match[1]) if code_match else None,
-        # Only controlled engine names leave this boundary; never echo SQL or
-        # arbitrary upstream text, including an unrecognised exception name.
-        "ck_error_name": error_name if error_name in known_names else None,
+        "ck_error_code": (int(code_match[1]) if code_match and abs(int(code_match[1])) <= 9007199254740991 else None),
+        "ck_error_name": error_name if error_name and re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", error_name) else None,
     }
     if error_name in CLICKHOUSE_PERMISSION_ERROR_NAMES:
         return ValidationIssue(

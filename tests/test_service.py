@@ -672,6 +672,10 @@ def test_validate_probe_diagnostics_survive_response_and_audit(monkeypatch) -> N
     )}]
     assert marker not in str(result)
     assert marker not in str(audit.detail)
+    assert set(audit.detail["probe_error_details"][0]) == {"probe_query_id", "body_complete"}
+    assert audit.detail["probe_error_details"][0]["body_complete"] is True
+    assert "_probe_audit" not in str(result)
+    assert marker not in issue["masked_message"]
     assert issue["elapsed_ms"] >= 0
 
 

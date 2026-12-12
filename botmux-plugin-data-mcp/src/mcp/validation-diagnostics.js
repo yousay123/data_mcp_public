@@ -1,19 +1,6 @@
-// Engine error names are protocol constants, never arbitrary upstream text.
-const CK_ERROR_NAMES = new Set([
-  'ACCESS_DENIED', 'AUTHENTICATION_FAILED', 'IP_ADDRESS_NOT_ALLOWED', 'UNKNOWN_USER',
-  'AMBIGUOUS_COLUMN_NAME', 'BAD_ARGUMENTS', 'CANNOT_PARSE_DATE', 'CANNOT_PARSE_DATETIME',
-  'CANNOT_PARSE_TEXT', 'DUPLICATE_COLUMN', 'ILLEGAL_AGGREGATION', 'ILLEGAL_COLUMN',
-  'ILLEGAL_TYPE_OF_ARGUMENT', 'INVALID_JOIN_ON_EXPRESSION', 'MISSING_COLUMNS',
-  'MULTIPLE_EXPRESSIONS_FOR_ALIAS', 'NOT_AN_AGGREGATE', 'NO_COMMON_TYPE',
-  'NO_SUCH_COLUMN_IN_TABLE', 'NUMBER_OF_ARGUMENTS_DOESNT_MATCH', 'SYNTAX_ERROR',
-  'TYPE_MISMATCH', 'UNKNOWN_AGGREGATE_FUNCTION', 'UNKNOWN_DATABASE', 'UNKNOWN_FORMAT',
-  'UNKNOWN_FUNCTION', 'UNKNOWN_IDENTIFIER', 'UNKNOWN_STORAGE', 'UNKNOWN_TABLE',
-  'UNKNOWN_TYPE', 'UNSUPPORTED_JOIN_KEYS', 'UNSUPPORTED_METHOD',
-  'MEMORY_LIMIT_EXCEEDED', 'TOO_MANY_SIMULTANEOUS_QUERIES',
-  'TIMEOUT_EXCEEDED', 'TOO_SLOW', 'QUOTA_EXCEEDED', 'TOO_MANY_ROWS_OR_BYTES',
-]);
+import { maskValidationMessage } from './validation-message-mask.js';
 
-export function safeValidationDiagnostics(issue) {
+export function safeValidationDiagnostics(issue, sql) {
   const result = {};
   if (issue?.failure_stage === 'query_access_probe') result.failure_stage = issue.failure_stage;
   if (typeof issue?.probe_query_id === 'string'
@@ -23,14 +10,16 @@ export function safeValidationDiagnostics(issue) {
   if (Number.isInteger(issue?.http_status) && issue.http_status >= 400 && issue.http_status <= 599) {
     result.http_status = issue.http_status;
   }
-  if (Number.isInteger(issue?.ck_error_code) && issue.ck_error_code >= 0 && issue.ck_error_code <= 999999) {
+  if (Number.isSafeInteger(issue?.ck_error_code)) {
     result.ck_error_code = issue.ck_error_code;
   }
-  if (CK_ERROR_NAMES.has(issue?.ck_error_name)) result.ck_error_name = issue.ck_error_name;
+  if (typeof issue?.ck_error_name === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(issue.ck_error_name)) result.ck_error_name = issue.ck_error_name;
   if (typeof issue?.retryable === 'boolean') result.retryable = issue.retryable;
   if (Number.isSafeInteger(issue?.elapsed_ms) && issue.elapsed_ms >= 0 && issue.elapsed_ms <= 86400000) {
     result.elapsed_ms = issue.elapsed_ms;
   }
+  const masked = maskValidationMessage(issue?.masked_message, sql);
+  if (masked) result.masked_message = masked;
   return result;
 }
 
@@ -103,27 +92,4 @@ export function validationExceptionGuidance(issue) {
   return result;
 }
 
-// Receipt-only callers get the same fixed guidance and allowlisted diagnostic
-// scalars, without schema, raw driver/parser text or arbitrary issue classes.
-export function validationFailureReceipt(body) {
-  const incoming = Array.isArray(body?.issues) ? body.issues : [];
-  const previouslyOmitted = Number.isSafeInteger(body?.omitted_issue_count)
-    && body.omitted_issue_count >= 0 && body.omitted_issue_count <= 1000000
-    ? body.omitted_issue_count : 0;
-  const total = incoming.length + previouslyOmitted;
-  const issues = incoming.slice(0, 20).flatMap(issue => {
-    const guidance = validationExceptionGuidance(issue);
-    return guidance ? [{ code: issue.code, severity: 'error', ...safeValidationDiagnostics(issue), ...guidance }] : [];
-  });
-  if (!issues.length) return {
-    status: 'validation_error',
-    ...(previouslyOmitted || incoming.length > 20 ? { omitted_issue_count: total } : {}),
-  };
-  return {
-    status: 'validation_error',
-    error_code: total === 1 ? issues[0].code : 'sql_validation_failed',
-    message: total === 1 ? issues[0].message : 'SQL 校验失败，请按安全问题码逐项处理',
-    ...(total > issues.length ? { omitted_issue_count: total - issues.length } : {}),
-    issues,
-  };
-}
+export { protectedValidationFailure as validationFailureReceipt } from './protected-validation-failure.js';

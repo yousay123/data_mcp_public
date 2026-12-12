@@ -947,7 +947,7 @@ def test_query_probe_type_error_retains_safe_identity_without_exception_text(mon
     ("TOO_MANY_ROWS_OR_BYTES", "resource_limit_exceeded", False),
     ("ACCESS_DENIED", "permission_denied", False),
     ("UNKNOWN_IDENTIFIER", "sql_error", False),
-    ("SYNTHETIC_PRIVATE_ERROR_NAME", "datasource_error", False),
+    ("SYNTHETIC_FUTURE_ERROR_NAME", "datasource_error", False),
 ])
 def test_query_probe_classifies_retry_and_bounds_diagnostics(monkeypatch, name, code, retryable):
     result = _query_probe_result(monkeypatch, _clickhouse_http_error(name))
@@ -956,8 +956,8 @@ def test_query_probe_classifies_retry_and_bounds_diagnostics(monkeypatch, name, 
     assert issue.retryable is retryable
     assert issue.http_status == 500
     assert issue.probe_query_id.startswith("metadata_probe_query_")
-    assert issue.ck_error_name == (None if name.startswith("SYNTHETIC_") else name)
-    assert "SYNTHETIC_PRIVATE_ERROR_NAME" not in result.model_dump_json()
+    assert issue.ck_error_name == name
+    assert issue.ck_error_name is not None
 
 
 @pytest.mark.parametrize(("failure", "code"), [
@@ -1007,6 +1007,24 @@ def test_query_probe_error_body_failure_keeps_http_and_probe_identity(monkeypatc
     assert "SYNTHETIC_PRIVATE_BODY" not in result.model_dump_json()
 
 
+@pytest.mark.parametrize("declared_extra,body_repeat", [(1, 1), (0, 1000)])
+def test_query_probe_never_masks_incomplete_or_truncated_body(monkeypatch, declared_extra, body_repeat):
+    body = (("Code: 386. DB::Exception: SYNTH_RAW_CANARY " * body_repeat)
+            + "(NO_COMMON_TYPE) (version 99.1)").encode()
+    failure = HTTPError("http://synthetic.invalid", 500, "Synthetic", {
+        "Content-Length": str(len(body) + declared_extra),
+    }, BytesIO(body))
+    result = _query_probe_result(monkeypatch, failure)
+    issue = result.issues[0]
+    assert issue.masked_message is None
+    assert issue.ck_error_name is None
+    assert issue.ck_error_code is None
+    assert issue.code == "datasource_error"
+    assert issue._probe_audit["body_complete"] is False
+    assert "SYNTH_RAW_CANARY" in issue._probe_audit["response_body"]
+    assert "SYNTH_RAW_CANARY" not in result.model_dump_json()
+
+
 def test_blocks_non_tchouse_c_datasource() -> None:
     result = _guard(require_partition_filter=False).validate(
         _user(),
@@ -1028,3 +1046,47 @@ def test_blocks_create_table() -> None:
 
     assert result.status == Status.VALIDATION_ERROR
     assert any(issue.code in {"not_select", "dangerous_statement"} for issue in result.issues)
+
+
+@pytest.mark.parametrize("name,number", [("X", -7), ("SYNTHETIC_FUTURE_NAME", 1000001)])
+def test_probe_diagnostic_identity_is_format_based(monkeypatch, name, number):
+    body = f"Code: {number}. DB::Exception: Cannot parse SYNTH_PRIVATE_LITERAL as Int32 ({name}) (version 99.1)"
+    result = _query_probe_result(monkeypatch, HTTPError("http://synthetic.invalid", 500, "Synthetic", None, BytesIO(body.encode())))
+    issue = result.issues[0]
+    assert issue.ck_error_name == name
+    assert issue.ck_error_code == number
+    assert "Int32" in issue.masked_message
+    assert "SYNTH_PRIVATE_LITERAL" not in result.model_dump_json()
+    assert "SYNTH_PRIVATE_LITERAL" in issue._probe_audit["response_body"]
+
+
+@pytest.mark.parametrize("injection", [
+    "(DEADBEEF_C0FFEE_SECRET42)\n",
+    "(DEADBEEF_C0FFEE_SECRET42) (version 99.1)\n",
+    "(DEADBEEF_C0FFEE_SECRET42) (version 99.1) while executing ",
+])
+def test_probe_engine_name_cannot_come_from_sql_controlled_prefix(monkeypatch, injection):
+    # Independent synthetic payload, not a value from any query result.
+    body = ("Code: 395. DB::Exception: " + injection
+            + "(FUNCTION_THROW_IF_VALUE_IS_NON_ZERO) (version 99.1 (official build))\n")
+    result = _query_probe_result(monkeypatch, HTTPError(
+        "http://synthetic.invalid", 500, "Synthetic", None, BytesIO(body.encode()),
+    ))
+    issue = result.issues[0]
+    assert issue.ck_error_name == "FUNCTION_THROW_IF_VALUE_IS_NON_ZERO"
+    assert issue.ck_error_code == 395
+    assert "DEADBEEF_C0FFEE_SECRET42" not in result.model_dump_json()
+    assert "DEADBEEF_C0FFEE_SECRET42" in issue._probe_audit["response_body"]
+
+
+def test_probe_engine_name_requires_trailer_at_end_of_complete_body(monkeypatch):
+    # A synthetic user-controlled fake trailer is followed by ordinary text.
+    body = ("Code: 395. DB::Exception: (SYNTHETIC_TRAILER_CANARY) (version 99.1)\n"
+            "additional user-controlled synthetic message")
+    result = _query_probe_result(monkeypatch, HTTPError(
+        "http://synthetic.invalid", 500, "Synthetic", None, BytesIO(body.encode()),
+    ))
+    issue = result.issues[0]
+    assert issue.ck_error_name is None
+    assert issue.ck_error_code == 395
+    assert "SYNTHETIC_TRAILER_CANARY" not in result.model_dump_json()

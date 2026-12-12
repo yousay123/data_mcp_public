@@ -585,6 +585,16 @@ class DataMcpService:
                         }, exclude_none=True)
                         for issue in result.issues if issue.probe_query_id
                     ],
+                    "probe_error_details": [
+                        # Shared service stderr is not a private result-data sink.
+                        # Never serialize the response body kept in the private context.
+                        {"probe_query_id": issue.probe_query_id, **{
+                            key: value for key, value in issue._probe_audit.items()
+                            if key in {"body_complete", "body_read_failed"}
+                            and isinstance(value, bool)
+                        }}
+                        for issue in result.issues if issue._probe_audit is not None
+                    ],
                     "repair_chain_id": active_chain_id,
                     "execution_mode": execution_mode,
                     "query_plan_max_runs": EXECUTION_MODE_MAX_RUNS[execution_mode],
